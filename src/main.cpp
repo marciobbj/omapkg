@@ -23,7 +23,7 @@ int runCli(int argc, char *argv[], const QString &command) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     app.setApplicationName("omapkg");
-    app.setApplicationVersion("0.3.0");
+    app.setApplicationVersion("0.3.1");
 
     bool asJson = false;
     bool notifySecurity = false;
@@ -100,7 +100,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("omapkg");
-    app.setApplicationVersion("0.3.0");
+    app.setApplicationVersion("0.3.1");
 
     // Matches the window to omapkg.desktop so the compositor
     // (Wayland app_id) and app launcher pick up the installed icon.
