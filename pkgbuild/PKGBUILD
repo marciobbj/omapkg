@@ -26,6 +26,11 @@ makedepends=('gcc' 'make')
 source=()
 sha256sums=()
 
+pkgver() {
+  cd "$startdir/.."
+  sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' manifest.json | head -n1
+}
+
 build() {
   cd "$startdir/.."
   OMAPKG_BUILD_DIR="$srcdir/build" ./bin/build

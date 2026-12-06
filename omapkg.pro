@@ -4,13 +4,16 @@ CONFIG += c++17 release
 TARGET = omapkg
 TEMPLATE = app
 
+include(version.pri)
+
 HEADERS += \
     src/backend.h \
     src/iconprovider.h \
     src/packagemodel.h \
     src/security.h \
     src/theme.h \
-    src/translator.h
+    src/translator.h \
+    src/version.h
 
 SOURCES += \
     src/main.cpp \
@@ -19,6 +22,7 @@ SOURCES += \
     src/packagemodel.cpp \
     src/security.cpp \
     src/theme.cpp \
-    src/translator.cpp
+    src/translator.cpp \
+    src/version.cpp
 
 RESOURCES += src/resources.qrc

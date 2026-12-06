@@ -16,6 +16,7 @@
 #include "iconprovider.h"
 #include "theme.h"
 #include "translator.h"
+#include "version.h"
 
 namespace {
 
@@ -23,7 +24,7 @@ int runCli(int argc, char *argv[], const QString &command) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     app.setApplicationName("omapkg");
-    app.setApplicationVersion("0.3.1");
+    app.setApplicationVersion(AppVersion::resolve(app.applicationDirPath()));
 
     bool asJson = false;
     bool notifySecurity = false;
@@ -91,16 +92,24 @@ int main(int argc, char *argv[]) {
         const QString cmd = QString::fromLocal8Bit(argv[1]);
         if (cmd == "list" || cmd == "updates" || cmd == "security" || cmd == "summary")
             return runCli(argc, argv, cmd);
+        if (cmd == "--version" || cmd == "-v") {
+            QCoreApplication app(argc, argv);
+            app.setApplicationName("omapkg");
+            const QString ver = AppVersion::resolve(app.applicationDirPath());
+            QTextStream(stdout) << "omapkg " << ver << "\n";
+            return 0;
+        }
         if (cmd == "--help" || cmd == "-h") {
             QTextStream(stdout)
-                << "Usage: omapkg [open|list|updates|security|summary] [--json] [--notify]\n";
+                << "Usage: omapkg [open|list|updates|security|summary] [--json] [--notify] [--version]\n";
             return 0;
         }
     }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("omapkg");
-    app.setApplicationVersion("0.3.1");
+    app.setApplicationVersion(AppVersion::resolve(app.applicationDirPath()));
+    AppVersionWatcher versionWatcher(app.applicationDirPath());
 
     // Matches the window to omapkg.desktop so the compositor
     // (Wayland app_id) and app launcher pick up the installed icon.

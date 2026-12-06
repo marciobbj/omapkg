@@ -10,6 +10,7 @@
 #include "security.h"
 #include "theme.h"
 #include "translator.h"
+#include "version.h"
 
 class OmapkgTests : public QObject {
     Q_OBJECT
@@ -610,6 +611,66 @@ private slots:
         QVERIFY(Security::readFreshKeyedCache(keyedFile, "hash-a", 3600, &cachedOut));
         QCOMPARE(cachedOut, QByteArray("{\"results\":[]}"));
         QVERIFY(!Security::readFreshKeyedCache(keyedFile, "hash-b", 3600, &cachedOut));
+    }
+
+    void versionResolutionAndManifestSync() {
+        // 1. Compiled-in version is auto-generated from manifest.json.
+        const QString repoManifest = QDir::cleanPath(QFileInfo(QStringLiteral(__FILE__)).absolutePath() + "/../manifest.json");
+        const QString compiled = AppVersion::compiledVersion();
+        QVERIFY(!compiled.isEmpty());
+        if (QFileInfo::exists(repoManifest))
+            QCOMPARE(compiled, AppVersion::readManifestVersion(repoManifest));
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        // 2. Rejects foreign plugin IDs and malformed JSON.
+        const QString foreignPath = tmp.filePath("foreign.json");
+        {
+            QFile f(foreignPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"id\":\"other.plugin\",\"version\":\"9.9.9\"}");
+        }
+        QVERIFY(AppVersion::readManifestVersion(foreignPath).isEmpty());
+
+        const QString invalidPath = tmp.filePath("invalid.json");
+        {
+            QFile f(invalidPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{broken");
+        }
+        QVERIFY(AppVersion::readManifestVersion(invalidPath).isEmpty());
+
+        // 3. Local checkout (<appDir>/../manifest.json) wins directly.
+        const QString checkoutDir = tmp.filePath("checkout");
+        const QString buildDir = checkoutDir + "/build";
+        QVERIFY(QDir().mkpath(buildDir));
+        {
+            QFile f(checkoutDir + "/manifest.json");
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"id\":\"marciobbj.omapkg\",\"version\":\"0.4.2\"}");
+        }
+        QCOMPARE(AppVersion::resolve(buildDir, {foreignPath}, "0.3.1"), QString("0.4.2"));
+
+        // 4. Installed binary prefers newer plugin manifest, never regresses to older one,
+        //    and falls back to compiled version when no manifest exists.
+        const QString installedBinDir = tmp.filePath("bin");
+        QVERIFY(QDir().mkpath(installedBinDir));
+        const QString newerManifest = tmp.filePath("newer-manifest.json");
+        {
+            QFile f(newerManifest);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"id\":\"marciobbj.omapkg\",\"version\":\"0.5.0\"}");
+        }
+        const QString olderManifest = tmp.filePath("older-manifest.json");
+        {
+            QFile f(olderManifest);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"id\":\"marciobbj.omapkg\",\"version\":\"0.2.0\"}");
+        }
+        QCOMPARE(AppVersion::resolve(installedBinDir, {newerManifest}, "0.3.1"), QString("0.5.0"));
+        QCOMPARE(AppVersion::resolve(installedBinDir, {olderManifest}, "0.3.1"), QString("0.3.1"));
+        QCOMPARE(AppVersion::resolve(installedBinDir, {tmp.filePath("missing.json")}, "0.3.1"), QString("0.3.1"));
     }
 };
 
