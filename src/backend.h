@@ -65,6 +65,16 @@ struct SystemUpdateLaunch {
     QStringList arguments;
 };
 
+struct UpdatesCacheData {
+    qint64 checkedAt = 0;
+    QHash<QString, QString> pacman;
+    QHash<QString, QString> aur;
+    QHash<QString, QString> flatpak;
+    QHash<QString, QString> plugins;
+    QHash<QString, QString> mise;
+    bool valid = false;
+};
+
 enum class PackageUpdateStrategy {
     None,
     OmarchyFullUpdate,
@@ -118,7 +128,7 @@ public:
     QVariantMap selectedDetails() const { return m_selectedDetails; }
     bool loadingDetails() const { return m_loadingDetails; }
 
-    Q_INVOKABLE void reloadPackages(bool checkForUpdatesAfter = true);
+    Q_INVOKABLE void reloadPackages(bool checkForUpdatesAfter = true, bool forceUpdateCheck = false);
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void checkSecurity(bool notifyOnNew = true);
     Q_INVOKABLE void updatePackage(const QString &pkgId);
@@ -165,6 +175,17 @@ public:
                                                         const QString &omarchyPluginUpdatePath,
                                                         const QString &xdgTerminalPath,
                                                         const QString &pluginId = {});
+    static constexpr qint64 kUpdatesCacheTtlSecs = 30 * 60;
+    static QString updatesCacheFilePath();
+    static UpdatesCacheData readUpdatesCache(const QString &filePath);
+    static bool writeUpdatesCache(const QString &filePath, const UpdatesCacheData &data);
+    static bool invalidateUpdatesCache(const QString &filePath);
+    static bool isUpdatesCacheFresh(const UpdatesCacheData &cache,
+                                    qint64 nowEpoch,
+                                    qint64 ttlSecs = kUpdatesCacheTtlSecs);
+    static void reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
+                                              const QVector<PackageItem> &installed,
+                                              const QHash<QString, PluginMeta> &pluginMeta = {});
 
 signals:
     void stateChanged();
@@ -208,6 +229,7 @@ private:
 
     bool m_loading = false;
     bool m_checkAfterLoad = false;
+    bool m_forceUpdateCheck = false;
     int m_pendingLoadTasks = 0;
     QString m_expacQOut;
     QString m_expacSOut;
@@ -221,6 +243,8 @@ private:
 
     bool m_checkingUpdates = false;
     int m_pendingUpdateTasks = 0;
+    int m_totalUpdateTasks = 0;
+    int m_succeededUpdateTasks = 0;
     QHash<QString, QString> m_pacmanUpdates;
     QHash<QString, QString> m_aurUpdates;
     QHash<QString, QString> m_flatpakUpdates;
