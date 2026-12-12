@@ -36,6 +36,9 @@ QVariant PackageModel::data(const QModelIndex &index, int role) const {
     case SecuritySeverityRole: return Security::highestSeverity(pkg.securityAdvisories);
     case SecurityAlertCountRole: return pkg.securityAdvisories.size();
     case SecurityAdvisoriesRole: return Security::advisoriesToVariantList(pkg.securityAdvisories);
+    case HasAurUrlMismatchRole: return pkg.hasAurUrlMismatch;
+    case AurMismatchVersionRole: return pkg.aurMismatchVersion;
+    case AurMismatchUrlRole: return pkg.aurMismatchUrl;
     default: return {};
     }
 }
@@ -63,6 +66,9 @@ QHash<int, QByteArray> PackageModel::roleNames() const {
         {SecuritySeverityRole, "securitySeverity"},
         {SecurityAlertCountRole, "securityAlertCount"},
         {SecurityAdvisoriesRole, "securityAdvisories"},
+        {HasAurUrlMismatchRole, "hasAurUrlMismatch"},
+        {AurMismatchVersionRole, "aurMismatchVersion"},
+        {AurMismatchUrlRole, "aurMismatchUrl"},
     };
 }
 
@@ -75,14 +81,23 @@ void PackageModel::applyUpdates(const QHash<QString, QString> &pacmanAndOmarchyU
                                 const QHash<QString, QString> &aurUpdates,
                                 const QHash<QString, QString> &flatpakUpdates,
                                 const QHash<QString, QString> &pluginUpdates,
-                                const QHash<QString, QString> &miseUpdates) {
+                                const QHash<QString, QString> &miseUpdates,
+                                const QHash<QString, AurUrlMismatch> &aurMismatches) {
     for (auto &pkg : m_all) {
         pkg.hasUpdate = false;
         pkg.availableVersion.clear();
+        pkg.hasAurUrlMismatch = false;
+        pkg.aurMismatchVersion.clear();
+        pkg.aurMismatchUrl.clear();
 
         if ((pkg.source == "omarchy" || pkg.source == "pacman") && pacmanAndOmarchyUpdates.contains(pkg.name)) {
             pkg.hasUpdate = true;
             pkg.availableVersion = pacmanAndOmarchyUpdates.value(pkg.name);
+        } else if (pkg.source == "aur" && aurMismatches.contains(pkg.name)) {
+            const AurUrlMismatch mismatch = aurMismatches.value(pkg.name);
+            pkg.hasAurUrlMismatch = true;
+            pkg.aurMismatchVersion = mismatch.aurVersion;
+            pkg.aurMismatchUrl = mismatch.aurUrl;
         } else if (pkg.source == "aur" && aurUpdates.contains(pkg.name)) {
             pkg.hasUpdate = true;
             pkg.availableVersion = aurUpdates.value(pkg.name);
@@ -168,6 +183,9 @@ QVariantMap PackageModel::toVariantMap(const PackageItem &pkg) {
         {"securitySeverity", Security::highestSeverity(pkg.securityAdvisories)},
         {"securityAlertCount", pkg.securityAdvisories.size()},
         {"securityAdvisories", Security::advisoriesToVariantList(pkg.securityAdvisories)},
+        {"hasAurUrlMismatch", pkg.hasAurUrlMismatch},
+        {"aurMismatchVersion", pkg.aurMismatchVersion},
+        {"aurMismatchUrl", pkg.aurMismatchUrl},
     };
 }
 

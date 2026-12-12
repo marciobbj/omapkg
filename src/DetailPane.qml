@@ -365,6 +365,65 @@ Rectangle {
                 }
             }
 
+            // AUR upstream URL mismatch warning banner.
+            Rectangle {
+                visible: !!root.pkg.hasAurUrlMismatch
+                Layout.fillWidth: true
+                implicitHeight: mismatchCol.implicitHeight + 18
+                radius: Math.min(8, theme.radius)
+                color: Qt.rgba(Qt.color(theme.orange).r, Qt.color(theme.orange).g, Qt.color(theme.orange).b, 0.14)
+                border.width: 1
+                border.color: Qt.rgba(Qt.color(theme.orange).r, Qt.color(theme.orange).g, Qt.color(theme.orange).b, 0.5)
+
+                ColumnLayout {
+                    id: mismatchCol
+                    anchors.fill: parent
+                    anchors.margins: 9
+                    spacing: 4
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("AUR source mismatch")
+                        color: theme.orange
+                        font.pixelSize: 12
+                        font.bold: true
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("Skipped AUR update (%1) because its upstream URL differs from the installed package.").arg(root.pkg.aurMismatchVersion || "")
+                        color: theme.lightForeground
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                        visible: Boolean(root.pkg.aurMismatchUrl && root.pkg.aurMismatchUrl.length > 0)
+                        Layout.fillWidth: true
+                        text: qsTr("AUR URL: %1").arg(root.pkg.aurMismatchUrl || "")
+                        color: theme.darkForeground
+                        font.pixelSize: 11
+                        font.family: "monospace"
+                        wrapMode: Text.WrapAnywhere
+
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: root.isSafeHttpUrl(root.pkg.aurMismatchUrl)
+                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            onClicked: if (root.isSafeHttpUrl(root.pkg.aurMismatchUrl)) Qt.openUrlExternally(root.pkg.aurMismatchUrl)
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("Add IgnorePkg = %1 to /etc/pacman.conf to also skip it in omarchy-update and yay.").arg(root.pkg.name || "")
+                        color: theme.darkForeground
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
             // Update callout banner.
             Rectangle {
                 visible: !!root.pkg.hasUpdate

@@ -72,6 +72,7 @@ struct UpdatesCacheData {
     QHash<QString, QString> flatpak;
     QHash<QString, QString> plugins;
     QHash<QString, QString> mise;
+    QHash<QString, AurUrlMismatch> aurMismatches;
     bool valid = false;
 };
 
@@ -186,6 +187,14 @@ public:
     static void reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
                                               const QVector<PackageItem> &installed,
                                               const QHash<QString, PluginMeta> &pluginMeta = {});
+    static bool urlsMatchForAurUpdate(const QString &installedUrl, const QString &aurUrl);
+    static QHash<QString, QString> parseAurRpcUrls(const QByteArray &json);
+    static QHash<QString, QString> filterAurUpdatesByUpstreamUrl(
+        const QHash<QString, QString> &candidateAurUpdates,
+        const QHash<QString, QString> &aurUrlsByName,
+        const QVector<PackageItem> &installedPackages,
+        QHash<QString, AurUrlMismatch> *mismatchesOut = nullptr);
+    static QString buildAurUpdateAllIgnoreArg(const QHash<QString, AurUrlMismatch> &aurMismatches);
 
 signals:
     void stateChanged();
@@ -196,6 +205,7 @@ signals:
 private:
     void startReloadStepFinished();
     void finalizePackageLoad();
+    void fetchAurRpcUrlsAsync(const QStringList &pkgNames);
     void finishUpdateCheckStep();
     void finishSecurityCheckStep();
     bool hasPendingSystemUpdates() const;
@@ -250,6 +260,8 @@ private:
     QHash<QString, QString> m_flatpakUpdates;
     QHash<QString, QString> m_pluginUpdates;
     QHash<QString, QString> m_miseUpdates;
+    QHash<QString, QString> m_aurRpcUrls;
+    QHash<QString, AurUrlMismatch> m_aurMismatches;
     qint64 m_lastCheckedEpoch = 0;
 
     bool m_checkingSecurity = false;
