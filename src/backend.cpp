@@ -20,6 +20,7 @@
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 
 namespace {
 
@@ -880,8 +881,8 @@ void Backend::finalizePackageLoad() {
 
     // Preserve any already-discovered update and security markers until the next check completes.
     if (!m_pacmanUpdates.isEmpty() || !m_aurUpdates.isEmpty() || !m_flatpakUpdates.isEmpty()
-        || !m_pluginUpdates.isEmpty() || !m_miseUpdates.isEmpty()) {
-        m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates);
+        || !m_pluginUpdates.isEmpty() || !m_miseUpdates.isEmpty() || !m_aurMismatches.isEmpty()) {
+        m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates, m_aurMismatches);
     }
     if (!m_securityAdvisories.isEmpty())
         m_model.applySecurityAdvisories(m_securityAdvisories);
@@ -898,8 +899,9 @@ void Backend::finalizePackageLoad() {
             m_flatpakUpdates = cached.flatpak;
             m_pluginUpdates = cached.plugins;
             m_miseUpdates = cached.mise;
+            m_aurMismatches = cached.aurMismatches;
             m_lastCheckedEpoch = cached.checkedAt;
-            m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates);
+            m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates, m_aurMismatches);
 
             if (isUpdatesCacheFresh(cached, QDateTime::currentSecsSinceEpoch()))
                 shouldCheckUpdates = false;
@@ -927,6 +929,8 @@ void Backend::checkUpdates() {
     m_flatpakUpdates.clear();
     m_pluginUpdates.clear();
     m_miseUpdates.clear();
+    m_aurRpcUrls.clear();
+    m_aurMismatches.clear();
     emit stateChanged();
 
     auto launchCheck = [&](const QString &program, const QStringList &args,
@@ -970,6 +974,15 @@ void Backend::checkUpdates() {
         // yay -Qua returns 0 when updates exist, and 1 with empty stderr when up to date.
         launchCheck(m_yayPath, {"-Qua"}, [this](const QString &out) {
             m_aurUpdates = parseUpdatesOutput(out);
+            if (!m_aurUpdates.isEmpty()) {
+                QStringList toVerify;
+                for (const auto &pkg : m_model.allPackages()) {
+                    if (pkg.source == "aur" && !pkg.url.trimmed().isEmpty() && m_aurUpdates.contains(pkg.name))
+                        toVerify.append(pkg.name);
+                }
+                if (!toVerify.isEmpty())
+                    fetchAurRpcUrlsAsync(toVerify);
+            }
         }, [](int code, QProcess::ExitStatus status, const QString &err) {
             return status == QProcess::NormalExit && (code == 0 || (code == 1 && err.trimmed().isEmpty()));
         });
@@ -1016,6 +1029,40 @@ void Backend::checkUpdates() {
         finishUpdateCheckStep();
 }
 
+void Backend::fetchAurRpcUrlsAsync(const QStringList &pkgNames) {
+    constexpr int kBatchSize = 50;
+    constexpr int kTimeoutMs = 8000;
+    const QString appVer = QCoreApplication::applicationVersion();
+    const QString userAgent = QStringLiteral("omapkg/") + (appVer.isEmpty() ? QStringLiteral("dev") : appVer);
+
+    for (int offset = 0; offset < pkgNames.size(); offset += kBatchSize) {
+        const QStringList batch = pkgNames.mid(offset, kBatchSize);
+        QUrl url(QStringLiteral("https://aur.archlinux.org/rpc/v5/info"));
+        QUrlQuery query;
+        for (const QString &name : batch)
+            query.addQueryItem(QStringLiteral("arg[]"), name);
+        url.setQuery(query);
+
+        ++m_pendingUpdateTasks;
+        QNetworkRequest req(url);
+        req.setHeader(QNetworkRequest::UserAgentHeader, userAgent);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(kTimeoutMs);
+
+        QNetworkReply *reply = m_nam.get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
+                const auto parsed = parseAurRpcUrls(reply->readAll());
+                for (auto it = parsed.constBegin(); it != parsed.constEnd(); ++it)
+                    m_aurRpcUrls.insert(it.key(), it.value());
+            }
+            reply->deleteLater();
+            finishUpdateCheckStep();
+        });
+    }
+}
+
 void Backend::finishUpdateCheckStep() {
     if (m_pendingUpdateTasks > 0)
         --m_pendingUpdateTasks;
@@ -1025,7 +1072,12 @@ void Backend::finishUpdateCheckStep() {
     m_checkingUpdates = false;
     const bool anySucceeded = (m_totalUpdateTasks == 0 || m_succeededUpdateTasks > 0);
     if (anySucceeded) {
-        m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates);
+        if (!m_aurUpdates.isEmpty() && !m_aurRpcUrls.isEmpty()) {
+            m_aurMismatches.clear();
+            m_aurUpdates = filterAurUpdatesByUpstreamUrl(
+                m_aurUpdates, m_aurRpcUrls, m_model.allPackages(), &m_aurMismatches);
+        }
+        m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates, m_aurMismatches);
         m_lastCheckedEpoch = QDateTime::currentSecsSinceEpoch();
 
         UpdatesCacheData cache;
@@ -1035,6 +1087,7 @@ void Backend::finishUpdateCheckStep() {
         cache.flatpak = m_flatpakUpdates;
         cache.plugins = m_pluginUpdates;
         cache.mise = m_miseUpdates;
+        cache.aurMismatches = m_aurMismatches;
         cache.valid = true;
         writeUpdatesCache(updatesCacheFilePath(), cache);
     }
@@ -1368,6 +1421,19 @@ UpdatesCacheData Backend::readUpdatesCache(const QString &filePath) {
     out.flatpak = readMap(QStringLiteral("flatpak"));
     out.plugins = readMap(QStringLiteral("plugins"));
     out.mise = readMap(QStringLiteral("mise"));
+    const QJsonObject mismatchesObj = root.value(QStringLiteral("aurMismatches")).toObject();
+    for (auto it = mismatchesObj.constBegin(); it != mismatchesObj.constEnd(); ++it) {
+        if (it.key().isEmpty() || !it.value().isObject())
+            continue;
+        const QJsonObject entry = it.value().toObject();
+        const QString aurUrl = entry.value(QStringLiteral("aurUrl")).toString().trimmed();
+        if (aurUrl.isEmpty())
+            continue;
+        out.aurMismatches.insert(it.key(), {
+            entry.value(QStringLiteral("aurVersion")).toString().trimmed(),
+            aurUrl,
+        });
+    }
     out.valid = true;
     return out;
 }
@@ -1383,6 +1449,14 @@ bool Backend::writeUpdatesCache(const QString &filePath, const UpdatesCacheData 
         return obj;
     };
 
+    QJsonObject mismatchesObj;
+    for (auto it = data.aurMismatches.constBegin(); it != data.aurMismatches.constEnd(); ++it) {
+        mismatchesObj.insert(it.key(), QJsonObject{
+            {"aurVersion", it.value().aurVersion},
+            {"aurUrl", it.value().aurUrl},
+        });
+    }
+
     const QJsonObject root{
         {"version", 1},
         {"checkedAt", static_cast<qint64>(data.checkedAt)},
@@ -1391,6 +1465,7 @@ bool Backend::writeUpdatesCache(const QString &filePath, const UpdatesCacheData 
         {"flatpak", toJsonObj(data.flatpak)},
         {"plugins", toJsonObj(data.plugins)},
         {"mise", toJsonObj(data.mise)},
+        {"aurMismatches", mismatchesObj},
     };
 
     const QFileInfo fi(filePath);
@@ -1497,6 +1572,197 @@ void Backend::reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
             ++it;
         }
     }
+
+    for (auto it = cache.aurMismatches.begin(); it != cache.aurMismatches.end();) {
+        const auto found = aurInstalled.constFind(it.key());
+        if (found == aurInstalled.constEnd()) {
+            it = cache.aurMismatches.erase(it);
+            continue;
+        }
+        if (!it.value().aurVersion.isEmpty() && !found.value().isEmpty()
+            && Security::compareArchVersions(found.value(), it.value().aurVersion) >= 0) {
+            it = cache.aurMismatches.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
+
+bool Backend::urlsMatchForAurUpdate(const QString &installedUrl, const QString &aurUrl) {
+    const QString aRaw = installedUrl.trimmed();
+    const QString bRaw = aurUrl.trimmed();
+    if (aRaw.isEmpty() || bRaw.isEmpty())
+        return true;
+
+    const QUrl urlA(aRaw);
+    const QUrl urlB(bRaw);
+    if (!urlA.isValid() || !urlB.isValid())
+        return true;
+
+    auto normalizeHost = [](QString host) {
+        host = host.trimmed().toLower();
+        if (host.startsWith(QStringLiteral("www.")))
+            host.remove(0, 4);
+        return host;
+    };
+
+    const QString hostA = normalizeHost(urlA.host());
+    const QString hostB = normalizeHost(urlB.host());
+    if (hostA.isEmpty() || hostB.isEmpty())
+        return true;
+
+    auto extractSegments = [](const QUrl &u) -> QStringList {
+        QStringList segs = u.path().split('/', Qt::SkipEmptyParts);
+        for (QString &s : segs)
+            s = s.trimmed().toLower();
+        if (!segs.isEmpty() && segs.last().endsWith(QStringLiteral(".git")))
+            segs.last().chop(4);
+        return segs;
+    };
+
+    struct ForgeKey {
+        bool isForge = false;
+        QString host;
+        QString owner;
+        QString repo;
+    };
+
+    auto toForgeKey = [](const QString &host, const QStringList &segs) -> ForgeKey {
+        auto checkPagesHost = [&](const QString &pagesSuffix, const QString &canonicalForge) -> ForgeKey {
+            if (!host.endsWith(pagesSuffix))
+                return {};
+            const QString prefix = host.left(host.size() - pagesSuffix.size());
+            if (prefix.isEmpty() || prefix.contains('.'))
+                return {};
+            return {true, canonicalForge, prefix, segs.value(0)};
+        };
+
+        if (ForgeKey ghPages = checkPagesHost(QStringLiteral(".github.io"), QStringLiteral("github.com")); ghPages.isForge)
+            return ghPages;
+        if (ForgeKey glPages = checkPagesHost(QStringLiteral(".gitlab.io"), QStringLiteral("gitlab.com")); glPages.isForge)
+            return glPages;
+
+        const bool knownForge =
+            host == QStringLiteral("github.com")
+            || host == QStringLiteral("gitlab.com")
+            || host == QStringLiteral("codeberg.org")
+            || host == QStringLiteral("bitbucket.org")
+            || host == QStringLiteral("sr.ht")
+            || host == QStringLiteral("git.sr.ht")
+            || host == QStringLiteral("gitea.com")
+            || host == QStringLiteral("sourceforge.net")
+            || host.startsWith(QStringLiteral("gitea."))
+            || host.startsWith(QStringLiteral("gitlab."))
+            || host.startsWith(QStringLiteral("git."));
+        if (!knownForge)
+            return {};
+
+        QString canonicalHost = (host == QStringLiteral("git.sr.ht")) ? QStringLiteral("sr.ht") : host;
+        if (canonicalHost == QStringLiteral("sourceforge.net")) {
+            if (segs.size() >= 2 && (segs.at(0) == QStringLiteral("projects") || segs.at(0) == QStringLiteral("p")))
+                return {true, canonicalHost, QStringLiteral("projects"), segs.at(1)};
+            return {true, canonicalHost, segs.value(0), segs.value(1)};
+        }
+
+        QString owner = segs.value(0);
+        if (canonicalHost == QStringLiteral("sr.ht") && owner.startsWith('~'))
+            owner.remove(0, 1);
+        return {true, canonicalHost, owner, segs.value(1)};
+    };
+
+    const QStringList segsA = extractSegments(urlA);
+    const QStringList segsB = extractSegments(urlB);
+    const ForgeKey forgeA = toForgeKey(hostA, segsA);
+    const ForgeKey forgeB = toForgeKey(hostB, segsB);
+
+    if (forgeA.isForge && forgeB.isForge) {
+        if (forgeA.host != forgeB.host)
+            return false;
+        if (!forgeA.owner.isEmpty() && !forgeB.owner.isEmpty() && forgeA.owner != forgeB.owner)
+            return false;
+        if (!forgeA.repo.isEmpty() && !forgeB.repo.isEmpty() && forgeA.repo != forgeB.repo)
+            return false;
+        return true;
+    }
+
+    if (forgeA.isForge != forgeB.isForge)
+        return false;
+
+    auto baseDomain = [](const QString &host) -> QString {
+        const QStringList parts = host.split('.', Qt::SkipEmptyParts);
+        if (parts.size() <= 2)
+            return host;
+        static const QSet<QString> secondLevel{"co", "com", "org", "net", "gov", "edu", "ac"};
+        const QString &tld = parts.last();
+        const QString &sld = parts.at(parts.size() - 2);
+        if (tld.size() == 2 && secondLevel.contains(sld) && parts.size() >= 3)
+            return parts.mid(parts.size() - 3).join('.');
+        return parts.mid(parts.size() - 2).join('.');
+    };
+
+    return baseDomain(hostA) == baseDomain(hostB);
+}
+
+QHash<QString, QString> Backend::parseAurRpcUrls(const QByteArray &json) {
+    QHash<QString, QString> urls;
+    if (json.trimmed().isEmpty())
+        return urls;
+
+    const QJsonDocument doc = QJsonDocument::fromJson(json);
+    if (!doc.isObject())
+        return urls;
+
+    const QJsonArray results = doc.object().value(QStringLiteral("results")).toArray();
+    for (const QJsonValue &val : results) {
+        if (!val.isObject())
+            continue;
+        const QJsonObject obj = val.toObject();
+        const QString name = obj.value(QStringLiteral("Name")).toString().trimmed();
+        const QString url = obj.value(QStringLiteral("URL")).toString().trimmed();
+        if (!name.isEmpty() && !url.isEmpty())
+            urls.insert(name, url);
+    }
+    return urls;
+}
+
+QHash<QString, QString> Backend::filterAurUpdatesByUpstreamUrl(
+    const QHash<QString, QString> &candidateAurUpdates,
+    const QHash<QString, QString> &aurUrlsByName,
+    const QVector<PackageItem> &installedPackages,
+    QHash<QString, AurUrlMismatch> *mismatchesOut) {
+    QHash<QString, QString> installedUrls;
+    for (const auto &pkg : installedPackages) {
+        if (pkg.source == "aur" && !pkg.url.trimmed().isEmpty())
+            installedUrls.insert(pkg.name, pkg.url.trimmed());
+    }
+
+    QHash<QString, QString> filtered;
+    for (auto it = candidateAurUpdates.constBegin(); it != candidateAurUpdates.constEnd(); ++it) {
+        const QString &name = it.key();
+        const QString &aurVersion = it.value();
+        const QString installedUrl = installedUrls.value(name);
+        const QString aurUrl = aurUrlsByName.value(name);
+
+        if (!installedUrl.isEmpty() && !aurUrl.isEmpty()
+            && !urlsMatchForAurUpdate(installedUrl, aurUrl)) {
+            if (mismatchesOut)
+                mismatchesOut->insert(name, {aurVersion, aurUrl});
+            continue;
+        }
+        filtered.insert(name, aurVersion);
+    }
+    return filtered;
+}
+
+QString Backend::buildAurUpdateAllIgnoreArg(const QHash<QString, AurUrlMismatch> &aurMismatches) {
+    QStringList ignored{QStringLiteral("gcc14"), QStringLiteral("gcc14-libs")};
+    QStringList extra = aurMismatches.keys();
+    extra.sort();
+    for (const QString &pkgName : extra) {
+        if (!pkgName.isEmpty() && !ignored.contains(pkgName))
+            ignored.append(pkgName);
+    }
+    return ignored.join(',');
 }
 
 bool Backend::hasPendingSystemUpdates() const {
@@ -1574,7 +1840,7 @@ void Backend::updatePackage(const QString &pkgId) {
         return;
 
     const PackageItem *pkg = m_model.findById(pkgId);
-    if (!pkg)
+    if (!pkg || pkg->hasAurUrlMismatch)
         return;
 
     const PackageUpdateStrategy strategy = planPackageUpdate(pkg->source, hasPendingSystemUpdates());
@@ -1668,7 +1934,7 @@ void Backend::updateAll() {
         commands.append({
             m_yayPath,
             {"--sudo", m_pkexecPath, "--sudoflags", "", "-Sua", "--noconfirm", "--cleanafter",
-             "--ignore", "gcc14,gcc14-libs"},
+             "--ignore", buildAurUpdateAllIgnoreArg(m_aurMismatches)},
             tr("Updating AUR packages"),
             true,
             false
@@ -1708,7 +1974,7 @@ void Backend::removePackage(const QString &pkgId) {
         return;
 
     const PackageItem *pkg = m_model.findById(pkgId);
-    if (!pkg)
+    if (!pkg || pkg->hasAurUrlMismatch)
         return;
 
     QList<QueuedCommand> commands;
@@ -2008,7 +2274,7 @@ void Backend::loadPackageDetails(const QString &pkgId) {
 
 void Backend::launchApp(const QString &pkgId) {
     const PackageItem *pkg = m_model.findById(pkgId);
-    if (!pkg)
+    if (!pkg || pkg->hasAurUrlMismatch)
         return;
 
     if (pkg->source == "flatpak" && !m_flatpakPath.isEmpty()) {
@@ -2130,7 +2396,7 @@ QJsonObject Backend::runCliSnapshot(bool includeUpdates, bool includeSecurity, b
         }
 
         const auto pacUpdates = parseUpdatesOutput(finishAsync(pacProc));
-        const auto aurUpdates = parseUpdatesOutput(finishAsync(aurProc));
+        auto aurUpdates = parseUpdatesOutput(finishAsync(aurProc));
         const auto fpUpdates = parseFlatpakUpdates(finishAsync(fpProc));
         const auto miseUpdates = parseMiseOutdated(finishAsync(miseProc));
         QHash<QString, QString> pluginUpdates;
@@ -2141,7 +2407,56 @@ QJsonObject Backend::runCliSnapshot(bool includeUpdates, bool includeSecurity, b
                 pluginUpdates.insert(job.id, remoteSha.left(7));
             }
         }
-        m_model.applyUpdates(pacUpdates, aurUpdates, fpUpdates, pluginUpdates, miseUpdates);
+
+        QHash<QString, AurUrlMismatch> aurMismatches;
+        if (!aurUpdates.isEmpty()) {
+            QStringList toVerify;
+            for (const auto &pkg : m_model.allPackages()) {
+                if (pkg.source == "aur" && !pkg.url.trimmed().isEmpty() && aurUpdates.contains(pkg.name))
+                    toVerify.append(pkg.name);
+            }
+            if (!toVerify.isEmpty()) {
+                QHash<QString, QString> rpcUrls;
+                constexpr int kBatchSize = 50;
+                constexpr int kTimeoutMs = 8000;
+                const QString appVer = QCoreApplication::applicationVersion();
+                const QString userAgent = QStringLiteral("omapkg/") + (appVer.isEmpty() ? QStringLiteral("dev") : appVer);
+                for (int offset = 0; offset < toVerify.size(); offset += kBatchSize) {
+                    QUrl url(QStringLiteral("https://aur.archlinux.org/rpc/v5/info"));
+                    QUrlQuery query;
+                    for (const QString &name : toVerify.mid(offset, kBatchSize))
+                        query.addQueryItem(QStringLiteral("arg[]"), name);
+                    url.setQuery(query);
+
+                    QNetworkRequest req(url);
+                    req.setHeader(QNetworkRequest::UserAgentHeader, userAgent);
+                    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+                    req.setTransferTimeout(kTimeoutMs);
+
+                    QEventLoop loop;
+                    QTimer timer;
+                    timer.setSingleShot(true);
+                    QNetworkReply *reply = m_nam.get(req);
+                    QObject::connect(&timer, &QTimer::timeout, reply, &QNetworkReply::abort);
+                    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+                    timer.start(kTimeoutMs);
+                    loop.exec();
+
+                    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
+                        const auto parsed = parseAurRpcUrls(reply->readAll());
+                        for (auto it = parsed.constBegin(); it != parsed.constEnd(); ++it)
+                            rpcUrls.insert(it.key(), it.value());
+                    }
+                    reply->deleteLater();
+                }
+                if (!rpcUrls.isEmpty()) {
+                    aurUpdates = filterAurUpdatesByUpstreamUrl(
+                        aurUpdates, rpcUrls, m_model.allPackages(), &aurMismatches);
+                }
+            }
+        }
+        m_model.applyUpdates(pacUpdates, aurUpdates, fpUpdates, pluginUpdates, miseUpdates, aurMismatches);
     }
 
     if (includeSecurity) {
@@ -2190,6 +2505,9 @@ QJsonObject Backend::runCliSnapshot(bool includeUpdates, bool includeSecurity, b
             {"explicit", pkg.explicitInstall},
             {"orphan", pkg.isOrphan},
             {"hasUpdate", pkg.hasUpdate},
+            {"hasAurUrlMismatch", pkg.hasAurUrlMismatch},
+            {"aurMismatchVersion", pkg.aurMismatchVersion},
+            {"aurMismatchUrl", pkg.aurMismatchUrl},
             {"hasSecurityAlert", !pkg.securityAdvisories.isEmpty()},
             {"securitySeverity", Security::highestSeverity(pkg.securityAdvisories)},
             {"securityAdvisories", advArr},

@@ -20,6 +20,7 @@ Item {
     required property bool isOrphan
     required property bool hasSecurityAlert
     required property string securitySeverity
+    required property bool hasAurUrlMismatch
     required property string iconName
 
     required property bool selected
@@ -188,6 +189,26 @@ Item {
                                   ? qsTr("Security · %1").arg(root.securitySeverity.toUpperCase())
                                   : qsTr("Security")
                             color: theme.red
+                            font.pixelSize: 10
+                            font.bold: true
+                        }
+                    }
+
+                    // AUR upstream URL mismatch pill.
+                    Rectangle {
+                        visible: root.hasAurUrlMismatch
+                        height: 18
+                        Layout.preferredWidth: mismatchTag.implicitWidth + 10
+                        Layout.minimumWidth: mismatchTag.implicitWidth + 10
+                        radius: Math.min(4, theme.radius)
+                        color: Qt.rgba(Qt.color(theme.orange).r, Qt.color(theme.orange).g,
+                                       Qt.color(theme.orange).b, 0.2)
+
+                        Text {
+                            id: mismatchTag
+                            anchors.centerIn: parent
+                            text: qsTr("AUR mismatch")
+                            color: theme.orange
                             font.pixelSize: 10
                             font.bold: true
                         }

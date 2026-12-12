@@ -18,6 +18,15 @@ struct SecurityAdvisory {
     QString source;       // "arch-security", "omarchy-marketplace", "osv"
 };
 
+struct AurUrlMismatch {
+    QString aurVersion;
+    QString aurUrl;
+
+    bool operator==(const AurUrlMismatch &other) const {
+        return aurVersion == other.aurVersion && aurUrl == other.aurUrl;
+    }
+};
+
 struct PackageItem {
     QString id;
     QString name;
@@ -34,6 +43,9 @@ struct PackageItem {
     bool isOrphan = false;
     bool isOmarchyDefault = false;
     bool hasUpdate = false;
+    bool hasAurUrlMismatch = false;
+    QString aurMismatchVersion;
+    QString aurMismatchUrl;
     QString iconName;
     QString desktopId;
     QVector<SecurityAdvisory> securityAdvisories;
@@ -93,7 +105,10 @@ public:
         HasSecurityAlertRole,
         SecuritySeverityRole,
         SecurityAlertCountRole,
-        SecurityAdvisoriesRole
+        SecurityAdvisoriesRole,
+        HasAurUrlMismatchRole,
+        AurMismatchVersionRole,
+        AurMismatchUrlRole
     };
 
     explicit PackageModel(QObject *parent = nullptr);
@@ -107,7 +122,8 @@ public:
                       const QHash<QString, QString> &aurUpdates,
                       const QHash<QString, QString> &flatpakUpdates,
                       const QHash<QString, QString> &pluginUpdates = {},
-                      const QHash<QString, QString> &miseUpdates = {});
+                      const QHash<QString, QString> &miseUpdates = {},
+                      const QHash<QString, AurUrlMismatch> &aurMismatches = {});
     void applySecurityAdvisories(const QHash<QString, QVector<SecurityAdvisory>> &advisoriesByPkgId);
 
     const QVector<PackageItem> &allPackages() const { return m_all; }

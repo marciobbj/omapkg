@@ -806,6 +806,128 @@ private slots:
         QVERIFY(!QFileInfo::exists(cachePath));
         QVERIFY(Backend::invalidateUpdatesCache(cachePath));
     }
+
+    void aurUpstreamUrlMismatchGuard() {
+        // 1. URL comparison rules (including issue #1 regent collision).
+        QVERIFY(!Backend::urlsMatchForAurUpdate(
+            "https://github.com/Kostya9406/regent",
+            "https://gitea.kosmos.org/raucao/regent"));
+        QVERIFY(!Backend::urlsMatchForAurUpdate(
+            "https://github.com/Kostya9406/regent",
+            "https://github.com/raucao/regent"));
+        QVERIFY(!Backend::urlsMatchForAurUpdate(
+            "https://github.com/org/app-one",
+            "https://github.com/org/app-two"));
+        QVERIFY(!Backend::urlsMatchForAurUpdate(
+            "https://github.com/Kostya9406/regent",
+            "https://unrelated-project.org"));
+        QVERIFY(!Backend::urlsMatchForAurUpdate(
+            "https://foo.org",
+            "https://bar.com"));
+
+        QVERIFY(Backend::urlsMatchForAurUpdate(
+            "https://github.com/Jguer/yay",
+            "https://github.com/jguer/yay.git"));
+        QVERIFY(Backend::urlsMatchForAurUpdate(
+            "https://github.com/Jguer/yay",
+            "https://github.com/Jguer/yay/releases"));
+        QVERIFY(Backend::urlsMatchForAurUpdate(
+            "https://jguer.github.io/yay",
+            "https://github.com/Jguer/yay"));
+        QVERIFY(Backend::urlsMatchForAurUpdate(
+            "http://www.spotify.com/",
+            "https://download.spotify.com/linux"));
+        QVERIFY(Backend::urlsMatchForAurUpdate("", "https://gitea.kosmos.org/raucao/regent"));
+        QVERIFY(Backend::urlsMatchForAurUpdate("https://github.com/Kostya9406/regent", ""));
+
+        // 2. AUR RPC v5 JSON parsing.
+        const QByteArray rpcJson =
+            "{\n"
+            "  \"version\": 5,\n"
+            "  \"type\": \"multiinfo\",\n"
+            "  \"results\": [\n"
+            "    {\"Name\": \"regent\", \"Version\": \"0.9.5-1\", \"URL\": \"https://gitea.kosmos.org/raucao/regent\"},\n"
+            "    {\"Name\": \"yay-bin\", \"Version\": \"12.4.3-1\", \"URL\": \"https://github.com/Jguer/yay\"}\n"
+            "  ]\n"
+            "}\n";
+        const auto rpcUrls = Backend::parseAurRpcUrls(rpcJson);
+        QCOMPARE(rpcUrls.value("regent"), QString("https://gitea.kosmos.org/raucao/regent"));
+        QCOMPARE(rpcUrls.value("yay-bin"), QString("https://github.com/Jguer/yay"));
+
+        // 3. Filtering excludes mismatched AUR updates and records mismatch metadata.
+        PackageItem regent;
+        regent.id = "aur:regent";
+        regent.name = "regent";
+        regent.displayName = "Regent";
+        regent.source = "aur";
+        regent.version = "0.7.0-1";
+        regent.url = "https://github.com/Kostya9406/regent";
+
+        PackageItem yayPkg;
+        yayPkg.id = "aur:yay-bin";
+        yayPkg.name = "yay-bin";
+        yayPkg.displayName = "yay-bin";
+        yayPkg.source = "aur";
+        yayPkg.version = "12.4.2-1";
+        yayPkg.url = "https://github.com/jguer/yay.git";
+
+        PackageItem noUrlPkg;
+        noUrlPkg.id = "aur:mystery-pkg";
+        noUrlPkg.name = "mystery-pkg";
+        noUrlPkg.displayName = "mystery-pkg";
+        noUrlPkg.source = "aur";
+        noUrlPkg.version = "1.0-1";
+
+        const QHash<QString, QString> candidates{
+            {"regent", "0.9.5-1"},
+            {"yay-bin", "12.4.3-1"},
+            {"mystery-pkg", "1.1-1"},
+        };
+        QHash<QString, AurUrlMismatch> mismatches;
+        const auto safeAur = Backend::filterAurUpdatesByUpstreamUrl(
+            candidates, rpcUrls, {regent, yayPkg, noUrlPkg}, &mismatches);
+
+        QVERIFY(!safeAur.contains("regent"));
+        QCOMPARE(safeAur.value("yay-bin"), QString("12.4.3-1"));
+        QCOMPARE(safeAur.value("mystery-pkg"), QString("1.1-1"));
+        QVERIFY(mismatches.contains("regent"));
+        QCOMPARE(mismatches.value("regent").aurVersion, QString("0.9.5-1"));
+        QCOMPARE(mismatches.value("regent").aurUrl, QString("https://gitea.kosmos.org/raucao/regent"));
+
+        // 4. Update-all ignore list protects mismatched packages during `yay -Sua`.
+        QCOMPARE(Backend::buildAurUpdateAllIgnoreArg({}), QString("gcc14,gcc14-libs"));
+        QCOMPARE(Backend::buildAurUpdateAllIgnoreArg(mismatches), QString("gcc14,gcc14-libs,regent"));
+
+        // 5. PackageModel exposes mismatch fields without marking the package as updatable.
+        PackageModel model;
+        model.setPackages({regent, yayPkg});
+        model.applyUpdates({}, safeAur, {}, {}, {}, mismatches);
+        QCOMPARE(model.updatesCount(), 1);
+        const QVariantMap regentMap = model.getById("aur:regent");
+        QCOMPARE(regentMap.value("hasUpdate").toBool(), false);
+        QCOMPARE(regentMap.value("hasAurUrlMismatch").toBool(), true);
+        QCOMPARE(regentMap.value("aurMismatchVersion").toString(), QString("0.9.5-1"));
+        QCOMPARE(regentMap.value("aurMismatchUrl").toString(), QString("https://gitea.kosmos.org/raucao/regent"));
+
+        // 6. Cache round-trip and reconciliation preserve and prune aurMismatches.
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString cachePath = tmp.filePath("updates-cache.json");
+        UpdatesCacheData cache;
+        cache.checkedAt = 1700000000;
+        cache.aur = safeAur;
+        cache.aurMismatches = mismatches;
+        cache.valid = true;
+        QVERIFY(Backend::writeUpdatesCache(cachePath, cache));
+
+        UpdatesCacheData loaded = Backend::readUpdatesCache(cachePath);
+        QVERIFY(loaded.valid);
+        QCOMPARE(loaded.aurMismatches, mismatches);
+
+        // Once regent is removed or reaches >= aurVersion, reconciliation prunes the mismatch.
+        Backend::reconcileUpdatesWithInstalled(loaded, {yayPkg});
+        QVERIFY(!loaded.aurMismatches.contains("regent"));
+    }
 };
 
 QTEST_MAIN(OmapkgTests)
