@@ -15,6 +15,7 @@
 #include <QNetworkRequest>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QTimer>
@@ -161,7 +162,7 @@ Backend::Backend(bool autoLoad, QObject *parent) : QObject(parent) {
     m_gtkLaunchPath = QStandardPaths::findExecutable("gtk-launch");
 
     if (autoLoad)
-        reloadPackages(true);
+        reloadPackages(true, false);
 }
 
 Backend::~Backend() {
@@ -780,7 +781,7 @@ void Backend::enrichWithDesktopEntries(QVector<PackageItem> &items) const {
     }
 }
 
-void Backend::reloadPackages(bool checkForUpdatesAfter) {
+void Backend::reloadPackages(bool checkForUpdatesAfter, bool forceUpdateCheck) {
     if (m_loading)
         return;
 
@@ -793,6 +794,7 @@ void Backend::reloadPackages(bool checkForUpdatesAfter) {
 
     m_loading = true;
     m_checkAfterLoad = checkForUpdatesAfter;
+    m_forceUpdateCheck = forceUpdateCheck;
     m_expacQOut.clear();
     m_expacSOut.clear();
     m_orphansOut.clear();
@@ -885,12 +887,31 @@ void Backend::finalizePackageLoad() {
         m_model.applySecurityAdvisories(m_securityAdvisories);
 
     m_loading = false;
+
+    bool shouldCheckUpdates = m_checkAfterLoad;
+    if (m_checkAfterLoad && !m_forceUpdateCheck) {
+        UpdatesCacheData cached = readUpdatesCache(updatesCacheFilePath());
+        if (cached.valid) {
+            reconcileUpdatesWithInstalled(cached, m_model.allPackages(), m_pluginMeta);
+            m_pacmanUpdates = cached.pacman;
+            m_aurUpdates = cached.aur;
+            m_flatpakUpdates = cached.flatpak;
+            m_pluginUpdates = cached.plugins;
+            m_miseUpdates = cached.mise;
+            m_lastCheckedEpoch = cached.checkedAt;
+            m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates);
+
+            if (isUpdatesCacheFresh(cached, QDateTime::currentSecsSinceEpoch()))
+                shouldCheckUpdates = false;
+        }
+    }
+
     emit stateChanged();
 
-    if (m_checkAfterLoad) {
+    if (shouldCheckUpdates)
         checkUpdates();
+    if (m_checkAfterLoad)
         checkSecurity(true);
-    }
 }
 
 void Backend::checkUpdates() {
@@ -899,6 +920,8 @@ void Backend::checkUpdates() {
 
     m_checkingUpdates = true;
     m_pendingUpdateTasks = 0;
+    m_totalUpdateTasks = 0;
+    m_succeededUpdateTasks = 0;
     m_pacmanUpdates.clear();
     m_aurUpdates.clear();
     m_flatpakUpdates.clear();
@@ -908,41 +931,62 @@ void Backend::checkUpdates() {
 
     auto launchCheck = [&](const QString &program, const QStringList &args,
                            std::function<void(const QString &)> handler,
+                           std::function<bool(int, QProcess::ExitStatus, const QString &)> isSuccess,
                            const QMap<QString, QString> &extraEnv = {}) {
         ++m_pendingUpdateTasks;
+        ++m_totalUpdateTasks;
         QProcess *proc = spawnAsync(this, program, args, true, extraEnv);
-        connect(proc, &QProcess::finished, this, [this, proc, handler](int, QProcess::ExitStatus) {
-            handler(QString::fromUtf8(proc->readAllStandardOutput()));
+        connect(proc, &QProcess::finished, this, [this, proc, handler, isSuccess](int exitCode, QProcess::ExitStatus status) {
+            const QString out = QString::fromUtf8(proc->readAllStandardOutput());
+            const QString err = QString::fromUtf8(proc->readAllStandardError());
+            if (isSuccess(exitCode, status, err)) {
+                ++m_succeededUpdateTasks;
+                handler(out);
+            }
             proc->deleteLater();
             finishUpdateCheckStep();
         });
-        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
-            proc->deleteLater();
-            finishUpdateCheckStep();
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) {
+                proc->deleteLater();
+                finishUpdateCheckStep();
+            }
         });
     };
 
+    auto zeroExitSuccess = [](int code, QProcess::ExitStatus status, const QString &) {
+        return status == QProcess::NormalExit && code == 0;
+    };
+
     if (!m_checkupdatesPath.isEmpty()) {
+        // checkupdates returns 0 when updates exist, 2 when up to date, and 1 on failure.
         launchCheck(m_checkupdatesPath, {"--nocolor"}, [this](const QString &out) {
             m_pacmanUpdates = parseUpdatesOutput(out);
+        }, [](int code, QProcess::ExitStatus status, const QString &) {
+            return status == QProcess::NormalExit && (code == 0 || code == 2);
         });
     }
     if (!m_yayPath.isEmpty()) {
+        // yay -Qua returns 0 when updates exist, and 1 with empty stderr when up to date.
         launchCheck(m_yayPath, {"-Qua"}, [this](const QString &out) {
             m_aurUpdates = parseUpdatesOutput(out);
+        }, [](int code, QProcess::ExitStatus status, const QString &err) {
+            return status == QProcess::NormalExit && (code == 0 || (code == 1 && err.trimmed().isEmpty()));
         });
     }
     if (!m_flatpakPath.isEmpty()) {
         launchCheck(m_flatpakPath, {"remote-ls", "--updates", "--app", "--columns=application,version"},
                     [this](const QString &out) {
                         m_flatpakUpdates = parseFlatpakUpdates(out);
-                    });
+                    },
+                    zeroExitSuccess);
     }
     if (!m_misePath.isEmpty()) {
         launchCheck(m_misePath, {"-C", QDir::homePath(), "outdated", "--json"},
                     [this](const QString &out) {
                         m_miseUpdates = parseMiseOutdated(out);
                     },
+                    zeroExitSuccess,
                     {{"MISE_MINIMUM_RELEASE_AGE", "0"}});
     }
     if (!m_gitPath.isEmpty()) {
@@ -963,6 +1007,7 @@ void Backend::checkUpdates() {
                                 m_pluginUpdates.insert(pluginId, remoteSha.left(7));
                             }
                         },
+                        zeroExitSuccess,
                         gitEnv);
         }
     }
@@ -972,19 +1017,35 @@ void Backend::checkUpdates() {
 }
 
 void Backend::finishUpdateCheckStep() {
-    --m_pendingUpdateTasks;
+    if (m_pendingUpdateTasks > 0)
+        --m_pendingUpdateTasks;
     if (m_pendingUpdateTasks > 0)
         return;
 
-    m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates);
     m_checkingUpdates = false;
-    m_lastCheckedEpoch = QDateTime::currentSecsSinceEpoch();
+    const bool anySucceeded = (m_totalUpdateTasks == 0 || m_succeededUpdateTasks > 0);
+    if (anySucceeded) {
+        m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates);
+        m_lastCheckedEpoch = QDateTime::currentSecsSinceEpoch();
+
+        UpdatesCacheData cache;
+        cache.checkedAt = m_lastCheckedEpoch;
+        cache.pacman = m_pacmanUpdates;
+        cache.aur = m_aurUpdates;
+        cache.flatpak = m_flatpakUpdates;
+        cache.plugins = m_pluginUpdates;
+        cache.mise = m_miseUpdates;
+        cache.valid = true;
+        writeUpdatesCache(updatesCacheFilePath(), cache);
+    }
     emit stateChanged();
 
     // Keep the Omarchy bar widget indicator in sync when updates finish or clear.
-    const QString omarchyShell = QStandardPaths::findExecutable("omarchy-shell");
-    if (!omarchyShell.isEmpty())
-        QProcess::startDetached(omarchyShell, {"marciobbj.omapkg", "refresh"});
+    if (anySucceeded) {
+        const QString omarchyShell = QStandardPaths::findExecutable("omarchy-shell");
+        if (!omarchyShell.isEmpty())
+            QProcess::startDetached(omarchyShell, {"marciobbj.omapkg", "refresh"});
+    }
 }
 
 void Backend::checkSecurity(bool notifyOnNew) {
@@ -1269,6 +1330,175 @@ SystemUpdateLaunch Backend::resolvePluginUpdateLaunch(const QString &omarchyTerm
     return {};
 }
 
+QString Backend::updatesCacheFilePath() {
+    return Security::cacheDirectory() + QStringLiteral("/updates-cache.json");
+}
+
+UpdatesCacheData Backend::readUpdatesCache(const QString &filePath) {
+    UpdatesCacheData out;
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly))
+        return out;
+
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject())
+        return out;
+
+    const QJsonObject root = doc.object();
+    if (root.value("version").toInt() != 1)
+        return out;
+
+    const qint64 checkedAt = root.value("checkedAt").toVariant().toLongLong();
+    if (checkedAt <= 0)
+        return out;
+
+    auto readMap = [&](const QString &key) -> QHash<QString, QString> {
+        QHash<QString, QString> map;
+        const QJsonObject obj = root.value(key).toObject();
+        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+            if (!it.key().isEmpty() && it.value().isString())
+                map.insert(it.key(), it.value().toString());
+        }
+        return map;
+    };
+
+    out.checkedAt = checkedAt;
+    out.pacman = readMap(QStringLiteral("pacman"));
+    out.aur = readMap(QStringLiteral("aur"));
+    out.flatpak = readMap(QStringLiteral("flatpak"));
+    out.plugins = readMap(QStringLiteral("plugins"));
+    out.mise = readMap(QStringLiteral("mise"));
+    out.valid = true;
+    return out;
+}
+
+bool Backend::writeUpdatesCache(const QString &filePath, const UpdatesCacheData &data) {
+    if (!data.valid || data.checkedAt <= 0)
+        return false;
+
+    auto toJsonObj = [](const QHash<QString, QString> &map) -> QJsonObject {
+        QJsonObject obj;
+        for (auto it = map.constBegin(); it != map.constEnd(); ++it)
+            obj.insert(it.key(), it.value());
+        return obj;
+    };
+
+    const QJsonObject root{
+        {"version", 1},
+        {"checkedAt", static_cast<qint64>(data.checkedAt)},
+        {"pacman", toJsonObj(data.pacman)},
+        {"aur", toJsonObj(data.aur)},
+        {"flatpak", toJsonObj(data.flatpak)},
+        {"plugins", toJsonObj(data.plugins)},
+        {"mise", toJsonObj(data.mise)},
+    };
+
+    const QFileInfo fi(filePath);
+    if (!QDir().mkpath(fi.absolutePath()))
+        return false;
+
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    if (file.write(payload) != payload.size()) {
+        file.cancelWriting();
+        return false;
+    }
+    return file.commit();
+}
+
+bool Backend::invalidateUpdatesCache(const QString &filePath) {
+    if (!QFileInfo::exists(filePath))
+        return true;
+    return QFile::remove(filePath);
+}
+
+bool Backend::isUpdatesCacheFresh(const UpdatesCacheData &cache, qint64 nowEpoch, qint64 ttlSecs) {
+    if (!cache.valid || cache.checkedAt <= 0 || ttlSecs <= 0)
+        return false;
+    const qint64 age = nowEpoch - cache.checkedAt;
+    return age >= 0 && age < ttlSecs;
+}
+
+void Backend::reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
+                                            const QVector<PackageItem> &installed,
+                                            const QHash<QString, PluginMeta> &pluginMeta) {
+    QHash<QString, QString> pacmanInstalled;
+    QHash<QString, QString> aurInstalled;
+    QHash<QString, QString> flatpakInstalled;
+    QHash<QString, QString> pluginInstalled;
+    QHash<QString, QString> miseInstalled;
+
+    for (const auto &pkg : installed) {
+        if (pkg.source == "omarchy" || pkg.source == "pacman")
+            pacmanInstalled.insert(pkg.name, pkg.version);
+        else if (pkg.source == "aur")
+            aurInstalled.insert(pkg.name, pkg.version);
+        else if (pkg.source == "flatpak")
+            flatpakInstalled.insert(pkg.name, pkg.version);
+        else if (pkg.source == "omarchy-plugin")
+            pluginInstalled.insert(pkg.name, pkg.version);
+        else if (pkg.source == "mise")
+            miseInstalled.insert(pkg.name, pkg.version);
+    }
+
+    auto pruneArch = [](QHash<QString, QString> &updates, const QHash<QString, QString> &inst) {
+        for (auto it = updates.begin(); it != updates.end();) {
+            const auto found = inst.constFind(it.key());
+            if (found == inst.constEnd()) {
+                it = updates.erase(it);
+                continue;
+            }
+            if (!it.value().isEmpty() && !found.value().isEmpty()
+                && Security::compareArchVersions(found.value(), it.value()) >= 0) {
+                it = updates.erase(it);
+                continue;
+            }
+            ++it;
+        }
+    };
+
+    pruneArch(cache.pacman, pacmanInstalled);
+    pruneArch(cache.aur, aurInstalled);
+
+    for (auto it = cache.flatpak.begin(); it != cache.flatpak.end();) {
+        const auto found = flatpakInstalled.constFind(it.key());
+        if (found == flatpakInstalled.constEnd()
+            || (!it.value().isEmpty() && found.value() == it.value())) {
+            it = cache.flatpak.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (auto it = cache.plugins.begin(); it != cache.plugins.end();) {
+        const auto found = pluginInstalled.constFind(it.key());
+        if (found == pluginInstalled.constEnd()) {
+            it = cache.plugins.erase(it);
+            continue;
+        }
+        const PluginMeta meta = pluginMeta.value(it.key());
+        const bool alreadyAtTarget =
+            (!it.value().isEmpty() && found.value() == it.value())
+            || (!it.value().isEmpty() && !meta.localHead.isEmpty() && meta.localHead.startsWith(it.value()));
+        if (alreadyAtTarget)
+            it = cache.plugins.erase(it);
+        else
+            ++it;
+    }
+
+    for (auto it = cache.mise.begin(); it != cache.mise.end();) {
+        const auto found = miseInstalled.constFind(it.key());
+        if (found == miseInstalled.constEnd()
+            || (!it.value().isEmpty() && found.value() == it.value())) {
+            it = cache.mise.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 bool Backend::hasPendingSystemUpdates() const {
     for (const auto &pkg : m_model.allPackages()) {
         if (pkg.hasUpdate && (pkg.source == "omarchy" || pkg.source == "pacman"))
@@ -1299,6 +1529,7 @@ bool Backend::launchOmarchySystemUpdate(const QString &title) {
         return false;
     }
 
+    invalidateUpdatesCache(updatesCacheFilePath());
     m_lastOperationSucceeded = true;
     m_statusMessage = tr("Updating Omarchy and Pacman packages");
     emit stateChanged();
@@ -1330,6 +1561,7 @@ bool Backend::launchOmarchyPluginUpdate(const QString &title, const QString &plu
         return false;
     }
 
+    invalidateUpdatesCache(updatesCacheFilePath());
     m_lastOperationSucceeded = true;
     m_statusMessage = tr("Updating Omarchy plugins");
     emit stateChanged();
@@ -1596,7 +1828,8 @@ void Backend::runNextCommand() {
         else
             m_statusMessage = tr("Completed successfully");
         emit operationChanged();
-        reloadPackages(true);
+        invalidateUpdatesCache(updatesCacheFilePath());
+        reloadPackages(true, true);
         return;
     }
 

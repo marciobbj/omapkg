@@ -23,6 +23,7 @@ ApplicationWindow {
     property bool logVisible: false
     property string pendingAction: ""
     property string pendingPkgId: ""
+    property int clockTick: 0
 
     readonly property bool modalOpen: helpVisible || confirmDialog.open
     readonly property bool typingInSearch: searchInput.activeFocus
@@ -64,6 +65,21 @@ ApplicationWindow {
         if (src === "omarchy-plugin") return qsTr("Omarchy Plugin")
         if (src === "mise") return qsTr("Mise")
         return src || ""
+    }
+
+    function formatLastChecked(epoch) {
+        if (!epoch || epoch <= 0)
+            return ""
+        var elapsed = Math.max(0, Math.floor(Date.now() / 1000) - epoch)
+        if (elapsed < 60)
+            return qsTr("Checked just now")
+        var mins = Math.floor(elapsed / 60)
+        if (mins < 60)
+            return qsTr("Checked %1m ago").arg(translator.formatNumber(mins))
+        var hours = Math.floor(mins / 60)
+        if (hours < 24)
+            return qsTr("Checked %1h ago").arg(translator.formatNumber(hours))
+        return qsTr("Checked %1").arg(translator.formatDate(epoch))
     }
 
     function promptRemove(pkgId) {
@@ -131,6 +147,13 @@ ApplicationWindow {
 
     Component.onCompleted: syncSelection()
 
+    Timer {
+        interval: 30000
+        running: backend.lastCheckedEpoch > 0 && !backend.checkingUpdates
+        repeat: true
+        onTriggered: win.clockTick++
+    }
+
     Connections {
         target: backend.packages
         function onStatsChanged() { win.syncSelection() }
@@ -197,7 +220,7 @@ ApplicationWindow {
         sequence: "R"
         context: Qt.ApplicationShortcut
         enabled: !win.typingInSearch && !win.modalOpen
-        onActivated: backend.reloadPackages(true)
+        onActivated: backend.reloadPackages(true, true)
     }
     Shortcut {
         sequence: "U"
@@ -373,7 +396,7 @@ ApplicationWindow {
                             border.width: 1
                             border.color: theme.selection
                         }
-                        onClicked: backend.reloadPackages(true)
+                        onClicked: backend.reloadPackages(true, true)
                     }
 
                     // Clean orphans button when orphans exist.
@@ -912,9 +935,15 @@ ApplicationWindow {
                             Item { Layout.fillWidth: true }
 
                             Text {
-                                visible: backend.checkingUpdates
-                                text: qsTr("Checking for updates…")
-                                color: theme.accent
+                                visible: backend.checkingUpdates || backend.lastCheckedEpoch > 0
+                                text: {
+                                    void translator.language
+                                    void win.clockTick
+                                    if (backend.checkingUpdates)
+                                        return qsTr("Checking for updates…")
+                                    return win.formatLastChecked(backend.lastCheckedEpoch)
+                                }
+                                color: backend.checkingUpdates ? theme.accent : theme.darkForeground
                                 font.pixelSize: 11
                             }
                         }

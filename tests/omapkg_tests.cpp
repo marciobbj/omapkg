@@ -672,6 +672,140 @@ private slots:
         QCOMPARE(AppVersion::resolve(installedBinDir, {olderManifest}, "0.3.1"), QString("0.3.1"));
         QCOMPARE(AppVersion::resolve(installedBinDir, {tmp.filePath("missing.json")}, "0.3.1"), QString("0.3.1"));
     }
+
+    void updatesCacheLifecycleAndReconciliation() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString cachePath = tmp.filePath("nested/updates-cache.json");
+
+        // 1. Missing, malformed, or wrong-version files return invalid cache.
+        QCOMPARE(Backend::readUpdatesCache(cachePath).valid, false);
+        {
+            QVERIFY(QDir().mkpath(QFileInfo(cachePath).absolutePath()));
+            QFile f(cachePath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{broken json");
+        }
+        QCOMPARE(Backend::readUpdatesCache(cachePath).valid, false);
+        {
+            QFile f(cachePath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(R"({"version":99,"checkedAt":1700000000})");
+        }
+        QCOMPARE(Backend::readUpdatesCache(cachePath).valid, false);
+
+        // 2. Round-trip write & read across all 5 sources (including empty flatpak version).
+        UpdatesCacheData written;
+        written.checkedAt = 1700000000;
+        written.pacman.insert("chromium", "132.0-1");
+        written.pacman.insert("linux", "6.12.2-1");
+        written.pacman.insert("removed-pkg", "2.0-1");
+        written.aur.insert("yay-bin", "12.4.3-1");
+        written.aur.insert("paru-bin", "2.0.5-1");
+        written.flatpak.insert("com.stremio.Stremio", "4.4.169");
+        written.flatpak.insert("org.onlyoffice.desktopeditors", "");
+        written.plugins.insert("user.updated", "abcdef1");
+        written.plugins.insert("user.outdated", "1234567");
+        written.mise.insert("node", "22.12.0");
+        written.mise.insert("python", "3.13.1");
+        written.valid = true;
+
+        QVERIFY(Backend::writeUpdatesCache(cachePath, written));
+        UpdatesCacheData loaded = Backend::readUpdatesCache(cachePath);
+        QVERIFY(loaded.valid);
+        QCOMPARE(loaded.checkedAt, 1700000000LL);
+        QCOMPARE(loaded.pacman, written.pacman);
+        QCOMPARE(loaded.aur, written.aur);
+        QCOMPARE(loaded.flatpak, written.flatpak);
+        QCOMPARE(loaded.plugins, written.plugins);
+        QCOMPARE(loaded.mise, written.mise);
+
+        // 3. TTL freshness boundaries (default 30 min = 1800s) & clock-skew protection.
+        QCOMPARE(Backend::kUpdatesCacheTtlSecs, 1800LL);
+        QVERIFY(Backend::isUpdatesCacheFresh(loaded, 1700000000));
+        QVERIFY(Backend::isUpdatesCacheFresh(loaded, 1700001799));
+        QVERIFY(!Backend::isUpdatesCacheFresh(loaded, 1700001800));
+        QVERIFY(!Backend::isUpdatesCacheFresh(loaded, 1700003000));
+        QVERIFY(!Backend::isUpdatesCacheFresh(loaded, 1699999999));
+
+        // 4. Reconciliation drops uninstalled and already-upgraded packages.
+        PackageItem chromium;
+        chromium.name = "chromium";
+        chromium.source = "omarchy";
+        chromium.version = "132.0-1"; // already upgraded
+
+        PackageItem linuxPkg;
+        linuxPkg.name = "linux";
+        linuxPkg.source = "pacman";
+        linuxPkg.version = "6.12.1-1"; // still outdated
+
+        PackageItem yayPkg;
+        yayPkg.name = "yay-bin";
+        yayPkg.source = "aur";
+        yayPkg.version = "12.4.4-1"; // newer than cached target
+
+        PackageItem paruPkg;
+        paruPkg.name = "paru-bin";
+        paruPkg.source = "aur";
+        paruPkg.version = "2.0.4-1"; // still outdated
+
+        PackageItem stremio;
+        stremio.name = "com.stremio.Stremio";
+        stremio.source = "flatpak";
+        stremio.version = "4.4.169"; // already upgraded
+
+        PackageItem onlyoffice;
+        onlyoffice.name = "org.onlyoffice.desktopeditors";
+        onlyoffice.source = "flatpak";
+        onlyoffice.version = "9.2.1"; // cached target is empty -> keep
+
+        PackageItem updatedPlugin;
+        updatedPlugin.name = "user.updated";
+        updatedPlugin.source = "omarchy-plugin";
+        updatedPlugin.version = "1.0.0";
+
+        PackageItem outdatedPlugin;
+        outdatedPlugin.name = "user.outdated";
+        outdatedPlugin.source = "omarchy-plugin";
+        outdatedPlugin.version = "1.0.0";
+
+        PackageItem nodeTool;
+        nodeTool.name = "node";
+        nodeTool.source = "mise";
+        nodeTool.version = "22.12.0"; // already upgraded
+
+        PackageItem pythonTool;
+        pythonTool.name = "python";
+        pythonTool.source = "mise";
+        pythonTool.version = "3.13.0"; // still outdated
+
+        QHash<QString, PluginMeta> pluginMeta;
+        pluginMeta["user.updated"].localHead = "abcdef1234567890abcdef1234567890abcdef12";
+        pluginMeta["user.outdated"].localHead = "9999999999999999999999999999999999999999";
+
+        Backend::reconcileUpdatesWithInstalled(
+            loaded,
+            {chromium, linuxPkg, yayPkg, paruPkg, stremio, onlyoffice,
+             updatedPlugin, outdatedPlugin, nodeTool, pythonTool},
+            pluginMeta);
+
+        QVERIFY(!loaded.pacman.contains("chromium"));
+        QVERIFY(!loaded.pacman.contains("removed-pkg"));
+        QCOMPARE(loaded.pacman.value("linux"), QString("6.12.2-1"));
+        QVERIFY(!loaded.aur.contains("yay-bin"));
+        QCOMPARE(loaded.aur.value("paru-bin"), QString("2.0.5-1"));
+        QVERIFY(!loaded.flatpak.contains("com.stremio.Stremio"));
+        QVERIFY(loaded.flatpak.contains("org.onlyoffice.desktopeditors"));
+        QVERIFY(!loaded.plugins.contains("user.updated"));
+        QCOMPARE(loaded.plugins.value("user.outdated"), QString("1234567"));
+        QVERIFY(!loaded.mise.contains("node"));
+        QCOMPARE(loaded.mise.value("python"), QString("3.13.1"));
+
+        // 5. Invalidation removes file and is idempotent when missing.
+        QVERIFY(Backend::invalidateUpdatesCache(cachePath));
+        QVERIFY(!QFileInfo::exists(cachePath));
+        QVERIFY(Backend::invalidateUpdatesCache(cachePath));
+    }
 };
 
 QTEST_MAIN(OmapkgTests)
