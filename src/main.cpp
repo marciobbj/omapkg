@@ -39,7 +39,8 @@ int runCli(int argc, char *argv[], const QString &command) {
     Backend backend(false);
     const bool needUpdates = (command == "updates" || command == "summary");
     const bool needSecurity = (command == "security" || command == "summary");
-    const QJsonObject snap = backend.runCliSnapshot(needUpdates, needSecurity, notifySecurity);
+    const bool allowUpdatesCache = (command == "summary");
+    const QJsonObject snap = backend.runCliSnapshot(needUpdates, needSecurity, notifySecurity, allowUpdatesCache);
 
     QTextStream out(stdout);
     if (command == "summary") {

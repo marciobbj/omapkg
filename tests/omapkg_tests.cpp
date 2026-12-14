@@ -928,6 +928,175 @@ private slots:
         Backend::reconcileUpdatesWithInstalled(loaded, {yayPkg});
         QVERIFY(!loaded.aurMismatches.contains("regent"));
     }
+
+    void partialUpdateFailureAndFlatpakCommits() {
+        // 1. Flatpak list & updates parse active and target OSTree commits.
+        QHash<QString, QString> activeCommits;
+        const auto fpItems = Backend::parseFlatpakList(
+            QString::fromUtf8(
+                "com.usebottles.bottles\tBottles\t67.11\t536,7\u00A0MB\tRun Windows software\tflathub\t87914a98ebd6\n"
+                "org.ladybird.Ladybird\tLadybird\t2026.50.2\t120\u00A0MB\tBrowser\tladybird\t489ddf097ad6\n"),
+            &activeCommits);
+        QCOMPARE(fpItems.size(), 2);
+        QCOMPARE(activeCommits.value("com.usebottles.bottles"), QString("87914a98ebd6"));
+        QCOMPARE(activeCommits.value("org.ladybird.Ladybird"), QString("489ddf097ad6"));
+
+        QHash<QString, QString> targetCommits;
+        const auto fpUpdates = Backend::parseFlatpakUpdates(
+            "com.usebottles.bottles\t67.11\t3fb89553aa62\n",
+            &targetCommits);
+        QCOMPARE(fpUpdates.value("com.usebottles.bottles"), QString("67.11"));
+        QCOMPARE(targetCommits.value("com.usebottles.bottles"), QString("3fb89553aa62"));
+
+        // 2. Cache round-trip preserves flatpakCommits; reconciliation keeps same-version
+        //    Flathub rebuilds until the active commit actually matches the target commit.
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString cachePath = tmp.filePath("updates-cache.json");
+
+        UpdatesCacheData cache;
+        cache.checkedAt = 1700000000;
+        cache.flatpak.insert("com.usebottles.bottles", "67.11");
+        cache.flatpakCommits.insert("com.usebottles.bottles", "3fb89553aa62");
+        cache.valid = true;
+        QVERIFY(Backend::writeUpdatesCache(cachePath, cache));
+
+        UpdatesCacheData loaded = Backend::readUpdatesCache(cachePath);
+        QVERIFY(loaded.valid);
+        QCOMPARE(loaded.flatpakCommits.value("com.usebottles.bottles"), QString("3fb89553aa62"));
+
+        Backend::reconcileUpdatesWithInstalled(loaded, fpItems, {}, activeCommits);
+        QVERIFY(loaded.flatpak.contains("com.usebottles.bottles"));
+        QCOMPARE(loaded.flatpakCommits.value("com.usebottles.bottles"), QString("3fb89553aa62"));
+
+        // Once Bottles is updated to commit 3fb89553aa62, reconciliation prunes it.
+        activeCommits["com.usebottles.bottles"] = "3fb89553aa62";
+        Backend::reconcileUpdatesWithInstalled(loaded, fpItems, {}, activeCommits);
+        QVERIFY(!loaded.flatpak.contains("com.usebottles.bottles"));
+        QVERIFY(!loaded.flatpakCommits.contains("com.usebottles.bottles"));
+
+        // 3. Partial check failure preserves unaffected sources while still applying
+        //    succeeding sources and pruning packages upgraded/removed during the operation.
+        PackageItem miseBin;
+        miseBin.name = "mise-bin";
+        miseBin.source = "pacman";
+        miseBin.version = "2026.12.6-1";
+
+        PackageItem piAgent;
+        piAgent.name = "pi-coding-agent";
+        piAgent.source = "pacman";
+        piAgent.version = "1.9.1-1";
+
+        PackageItem ytDlp;
+        ytDlp.name = "yt-dlp";
+        ytDlp.source = "pacman";
+        ytDlp.version = "2026.12.06-1";
+
+        PackageItem codex;
+        codex.name = "codex";
+        codex.source = "mise";
+        codex.version = "0.177.3";
+
+        PackageItem pluginOk;
+        pluginOk.name = "user.synced";
+        pluginOk.source = "omarchy-plugin";
+        pluginOk.version = "1.0.0";
+
+        PackageItem pluginFailed;
+        pluginFailed.name = "user.offline";
+        pluginFailed.source = "omarchy-plugin";
+        pluginFailed.version = "1.0.0";
+
+        PackageItem regent;
+        regent.name = "regent";
+        regent.source = "aur";
+        regent.version = "0.7.0-1";
+
+        QHash<QString, PluginMeta> pluginMeta;
+        pluginMeta["user.synced"].localHead = "1111111000000000000000000000000000000000";
+        pluginMeta["user.offline"].localHead = "2222222000000000000000000000000000000000";
+
+        UpdatesCacheData previous;
+        previous.pacman = {
+            {"mise-bin", "2026.12.7-1"},
+            {"pi-coding-agent", "1.10.0-1"},
+            {"yt-dlp", "2026.12.12-1"},
+        };
+        previous.flatpak = {
+            {"org.ladybird.Ladybird", "2026.50.2"},
+            {"com.usebottles.bottles", "67.11"},
+        };
+        previous.flatpakCommits = {
+            {"org.ladybird.Ladybird", "489ddf097ad6"},
+            {"com.usebottles.bottles", "3fb89553aa62"},
+        };
+        previous.mise = {{"codex", "0.177.4"}};
+        previous.plugins = {
+            {"user.synced", "aaaaaaa"},
+            {"user.offline", "bbbbbbb"},
+        };
+        previous.aurMismatches = {
+            {"regent", {"0.9.5-1", "https://gitea.kosmos.org/raucao/regent"}},
+        };
+        previous.valid = true;
+
+        // Simulate Ladybird just updated, checkupdates failed, flatpak + mise succeeded,
+        // one plugin check succeeded (up to date) and one failed, and AUR RPC failed.
+        UpdateCheckOutcome outcome;
+        outcome.pacmanSucceeded = false;
+        outcome.flatpakSucceeded = true;
+        outcome.flatpak = {{"com.usebottles.bottles", "67.11"}};
+        outcome.flatpakCommits = {{"com.usebottles.bottles", "3fb89553aa62"}};
+        outcome.miseSucceeded = true;
+        outcome.mise = {{"codex", "0.177.4"}};
+        outcome.aurSucceeded = true;
+        outcome.aurRpcComplete = false;
+        outcome.aur = {{"regent", "0.9.6-1"}};
+        outcome.succeededPlugins.insert("user.synced");
+        outcome.failedPlugins.insert("user.offline");
+
+        QHash<QString, QString> currentFpCommits{
+            {"com.usebottles.bottles", "87914a98ebd6"},
+            {"org.ladybird.Ladybird", "489ddf097ad6"},
+        };
+        QVector<PackageItem> installed = fpItems;
+        installed.append({miseBin, piAgent, ytDlp, codex, pluginOk, pluginFailed, regent});
+
+        const UpdatesCacheData merged = Backend::mergeUpdateCheckResults(
+            previous, outcome, installed, pluginMeta, currentFpCommits);
+
+        // Pacman updates survived the failed checkupdates run.
+        QCOMPARE(merged.pacman.size(), 3);
+        QCOMPARE(merged.pacman.value("mise-bin"), QString("2026.12.7-1"));
+        QCOMPARE(merged.pacman.value("pi-coding-agent"), QString("1.10.0-1"));
+        QCOMPARE(merged.pacman.value("yt-dlp"), QString("2026.12.12-1"));
+
+        // Flatpak reflects the fresh check (Ladybird gone, Bottles kept with target commit).
+        QVERIFY(!merged.flatpak.contains("org.ladybird.Ladybird"));
+        QCOMPARE(merged.flatpak.value("com.usebottles.bottles"), QString("67.11"));
+        QCOMPARE(merged.flatpakCommits.value("com.usebottles.bottles"), QString("3fb89553aa62"));
+
+        // Mise reflects the fresh check.
+        QCOMPARE(merged.mise.value("codex"), QString("0.177.4"));
+
+        // Per-plugin merge clears succeeded up-to-date plugin and preserves failed plugin.
+        QVERIFY(!merged.plugins.contains("user.synced"));
+        QCOMPARE(merged.plugins.value("user.offline"), QString("bbbbbbb"));
+
+        // Failed AUR RPC preserves mismatch guard and keeps regent out of safe AUR updates.
+        QVERIFY(!merged.aur.contains("regent"));
+        QVERIFY(merged.aurMismatches.contains("regent"));
+        QCOMPARE(merged.aurMismatches.value("regent").aurVersion, QString("0.9.6-1"));
+
+        // 4. GUI and CLI use distinct CHECKUPDATES_DB directories.
+        const QString guiDb = Backend::checkupdatesDbPath("gui");
+        const QString cliDb = Backend::checkupdatesDbPath("cli");
+        QVERIFY(!guiDb.isEmpty());
+        QVERIFY(!cliDb.isEmpty());
+        QVERIFY(guiDb != cliDb);
+        QVERIFY(!guiDb.endsWith("/checkup-db-0") && guiDb.contains("omapkg-checkup-gui-"));
+        QVERIFY(cliDb.contains("omapkg-checkup-cli-"));
+    }
 };
 
 QTEST_MAIN(OmapkgTests)

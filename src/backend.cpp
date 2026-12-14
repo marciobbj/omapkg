@@ -22,6 +22,8 @@
 #include <QUrl>
 #include <QUrlQuery>
 
+#include <unistd.h>
+
 namespace {
 
 QStringList defaultDesktopDirs() {
@@ -288,7 +290,8 @@ QHash<QString, QString> Backend::parseUpdatesOutput(const QString &output) {
     return updates;
 }
 
-QVector<PackageItem> Backend::parseFlatpakList(const QString &output) {
+QVector<PackageItem> Backend::parseFlatpakList(const QString &output,
+                                               QHash<QString, QString> *activeCommitsOut) {
     QVector<PackageItem> items;
     const QStringList lines = output.split('\n', Qt::SkipEmptyParts);
     for (const QString &line : lines) {
@@ -307,6 +310,11 @@ QVector<PackageItem> Backend::parseFlatpakList(const QString &output) {
         pkg.repository = parts.size() > 5 && !parts.at(5).trimmed().isEmpty()
                              ? parts.at(5).trimmed()
                              : QStringLiteral("flatpak");
+        if (activeCommitsOut && parts.size() > 6) {
+            const QString activeCommit = parts.at(6).trimmed();
+            if (!activeCommit.isEmpty())
+                activeCommitsOut->insert(pkg.name, activeCommit);
+        }
         pkg.source = "flatpak";
         pkg.explicitInstall = true;
         pkg.iconName = pkg.name;
@@ -317,7 +325,8 @@ QVector<PackageItem> Backend::parseFlatpakList(const QString &output) {
     return items;
 }
 
-QHash<QString, QString> Backend::parseFlatpakUpdates(const QString &output) {
+QHash<QString, QString> Backend::parseFlatpakUpdates(const QString &output,
+                                                     QHash<QString, QString> *commitsOut) {
     QHash<QString, QString> updates;
     const QStringList lines = output.split('\n', Qt::SkipEmptyParts);
     for (const QString &line : lines) {
@@ -327,6 +336,11 @@ QHash<QString, QString> Backend::parseFlatpakUpdates(const QString &output) {
             continue;
         const QString nextVer = parts.size() > 1 ? parts.at(1).trimmed() : QString();
         updates.insert(appId, nextVer);
+        if (commitsOut && parts.size() > 2) {
+            const QString commit = parts.at(2).trimmed();
+            if (!commit.isEmpty())
+                commitsOut->insert(appId, commit);
+        }
     }
     return updates;
 }
@@ -829,7 +843,7 @@ void Backend::reloadPackages(bool checkForUpdatesAfter, bool forceUpdateCheck) {
     if (!m_omarchyDefaultsPath.isEmpty())
         launchTask(m_omarchyDefaultsPath, {}, &m_defaultsOut);
     if (!m_flatpakPath.isEmpty())
-        launchTask(m_flatpakPath, {"list", "--app", "--columns=application,name,version,size,description,origin"},
+        launchTask(m_flatpakPath, {"list", "--app", "--columns=application,name,version,size,description,origin,active"},
                    &m_flatpakListOut);
     if (!m_omarchyPluginListPath.isEmpty())
         launchTask(m_omarchyPluginListPath, {"--json"}, &m_pluginListOut);
@@ -866,11 +880,12 @@ void Backend::finalizePackageLoad() {
     const auto dirSizes = parseDuSizes(m_duOut);
     m_pluginMeta.clear();
     m_miseMeta.clear();
+    m_flatpakActiveCommits.clear();
     m_miseRegistry = Security::parseMiseRegistry(m_miseRegistryOut);
 
     QVector<PackageItem> items = parseExpacInstalled(m_expacQOut, repoMap, orphans, omarchyDefaults);
     if (!m_flatpakListOut.isEmpty())
-        items.append(parseFlatpakList(m_flatpakListOut));
+        items.append(parseFlatpakList(m_flatpakListOut, &m_flatpakActiveCommits));
     if (!m_pluginsDir.isEmpty())
         items.append(parseOmarchyPlugins(m_pluginsDir, m_pluginListOut, dirSizes, &m_pluginMeta));
     if (!m_miseListOut.isEmpty())
@@ -879,9 +894,27 @@ void Backend::finalizePackageLoad() {
     enrichWithDesktopEntries(items);
     m_model.setPackages(std::move(items));
 
-    // Preserve any already-discovered update and security markers until the next check completes.
+    // Preserve any already-discovered update and security markers until the next check completes,
+    // pruning packages that were just upgraded or removed during the reload.
     if (!m_pacmanUpdates.isEmpty() || !m_aurUpdates.isEmpty() || !m_flatpakUpdates.isEmpty()
         || !m_pluginUpdates.isEmpty() || !m_miseUpdates.isEmpty() || !m_aurMismatches.isEmpty()) {
+        UpdatesCacheData inMemory;
+        inMemory.pacman = m_pacmanUpdates;
+        inMemory.aur = m_aurUpdates;
+        inMemory.flatpak = m_flatpakUpdates;
+        inMemory.flatpakCommits = m_flatpakUpdateCommits;
+        inMemory.plugins = m_pluginUpdates;
+        inMemory.mise = m_miseUpdates;
+        inMemory.aurMismatches = m_aurMismatches;
+        inMemory.valid = true;
+        reconcileUpdatesWithInstalled(inMemory, m_model.allPackages(), m_pluginMeta, m_flatpakActiveCommits);
+        m_pacmanUpdates = inMemory.pacman;
+        m_aurUpdates = inMemory.aur;
+        m_flatpakUpdates = inMemory.flatpak;
+        m_flatpakUpdateCommits = inMemory.flatpakCommits;
+        m_pluginUpdates = inMemory.plugins;
+        m_miseUpdates = inMemory.mise;
+        m_aurMismatches = inMemory.aurMismatches;
         m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates, m_aurMismatches);
     }
     if (!m_securityAdvisories.isEmpty())
@@ -893,10 +926,11 @@ void Backend::finalizePackageLoad() {
     if (m_checkAfterLoad && !m_forceUpdateCheck) {
         UpdatesCacheData cached = readUpdatesCache(updatesCacheFilePath());
         if (cached.valid) {
-            reconcileUpdatesWithInstalled(cached, m_model.allPackages(), m_pluginMeta);
+            reconcileUpdatesWithInstalled(cached, m_model.allPackages(), m_pluginMeta, m_flatpakActiveCommits);
             m_pacmanUpdates = cached.pacman;
             m_aurUpdates = cached.aur;
             m_flatpakUpdates = cached.flatpak;
+            m_flatpakUpdateCommits = cached.flatpakCommits;
             m_pluginUpdates = cached.plugins;
             m_miseUpdates = cached.mise;
             m_aurMismatches = cached.aurMismatches;
@@ -917,41 +951,46 @@ void Backend::finalizePackageLoad() {
 }
 
 void Backend::checkUpdates() {
-    if (m_checkingUpdates)
+    if (m_checkingUpdates) {
+        m_recheckUpdatesQueued = true;
         return;
+    }
 
     m_checkingUpdates = true;
+    m_recheckUpdatesQueued = false;
     m_pendingUpdateTasks = 0;
     m_totalUpdateTasks = 0;
     m_succeededUpdateTasks = 0;
-    m_pacmanUpdates.clear();
-    m_aurUpdates.clear();
-    m_flatpakUpdates.clear();
-    m_pluginUpdates.clear();
-    m_miseUpdates.clear();
+    m_aurRpcFailed = false;
+    m_stagedUpdateCheck = {};
     m_aurRpcUrls.clear();
-    m_aurMismatches.clear();
     emit stateChanged();
 
     auto launchCheck = [&](const QString &program, const QStringList &args,
                            std::function<void(const QString &)> handler,
                            std::function<bool(int, QProcess::ExitStatus, const QString &)> isSuccess,
-                           const QMap<QString, QString> &extraEnv = {}) {
+                           const QMap<QString, QString> &extraEnv = {},
+                           std::function<void()> onFailure = {}) {
         ++m_pendingUpdateTasks;
         ++m_totalUpdateTasks;
         QProcess *proc = spawnAsync(this, program, args, true, extraEnv);
-        connect(proc, &QProcess::finished, this, [this, proc, handler, isSuccess](int exitCode, QProcess::ExitStatus status) {
+        connect(proc, &QProcess::finished, this,
+                [this, proc, handler, isSuccess, onFailure](int exitCode, QProcess::ExitStatus status) {
             const QString out = QString::fromUtf8(proc->readAllStandardOutput());
             const QString err = QString::fromUtf8(proc->readAllStandardError());
             if (isSuccess(exitCode, status, err)) {
                 ++m_succeededUpdateTasks;
                 handler(out);
+            } else if (onFailure) {
+                onFailure();
             }
             proc->deleteLater();
             finishUpdateCheckStep();
         });
-        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError error) {
+        connect(proc, &QProcess::errorOccurred, this, [this, proc, onFailure](QProcess::ProcessError error) {
             if (error == QProcess::FailedToStart) {
+                if (onFailure)
+                    onFailure();
                 proc->deleteLater();
                 finishUpdateCheckStep();
             }
@@ -964,20 +1003,23 @@ void Backend::checkUpdates() {
 
     if (!m_checkupdatesPath.isEmpty()) {
         // checkupdates returns 0 when updates exist, 2 when up to date, and 1 on failure.
+        // Isolate CHECKUPDATES_DB so the GUI never contends on db.lck with the bar widget CLI or other tools.
         launchCheck(m_checkupdatesPath, {"--nocolor"}, [this](const QString &out) {
-            m_pacmanUpdates = parseUpdatesOutput(out);
+            m_stagedUpdateCheck.pacmanSucceeded = true;
+            m_stagedUpdateCheck.pacman = parseUpdatesOutput(out);
         }, [](int code, QProcess::ExitStatus status, const QString &) {
             return status == QProcess::NormalExit && (code == 0 || code == 2);
-        });
+        }, {{"CHECKUPDATES_DB", checkupdatesDbPath(QStringLiteral("gui"))}});
     }
     if (!m_yayPath.isEmpty()) {
         // yay -Qua returns 0 when updates exist, and 1 with empty stderr when up to date.
         launchCheck(m_yayPath, {"-Qua"}, [this](const QString &out) {
-            m_aurUpdates = parseUpdatesOutput(out);
-            if (!m_aurUpdates.isEmpty()) {
+            m_stagedUpdateCheck.aurSucceeded = true;
+            m_stagedUpdateCheck.aur = parseUpdatesOutput(out);
+            if (!m_stagedUpdateCheck.aur.isEmpty()) {
                 QStringList toVerify;
                 for (const auto &pkg : m_model.allPackages()) {
-                    if (pkg.source == "aur" && !pkg.url.trimmed().isEmpty() && m_aurUpdates.contains(pkg.name))
+                    if (pkg.source == "aur" && !pkg.url.trimmed().isEmpty() && m_stagedUpdateCheck.aur.contains(pkg.name))
                         toVerify.append(pkg.name);
                 }
                 if (!toVerify.isEmpty())
@@ -988,16 +1030,19 @@ void Backend::checkUpdates() {
         });
     }
     if (!m_flatpakPath.isEmpty()) {
-        launchCheck(m_flatpakPath, {"remote-ls", "--updates", "--app", "--columns=application,version"},
+        launchCheck(m_flatpakPath, {"remote-ls", "--updates", "--app", "--columns=application,version,commit"},
                     [this](const QString &out) {
-                        m_flatpakUpdates = parseFlatpakUpdates(out);
+                        m_stagedUpdateCheck.flatpakSucceeded = true;
+                        m_stagedUpdateCheck.flatpakCommits.clear();
+                        m_stagedUpdateCheck.flatpak = parseFlatpakUpdates(out, &m_stagedUpdateCheck.flatpakCommits);
                     },
                     zeroExitSuccess);
     }
     if (!m_misePath.isEmpty()) {
         launchCheck(m_misePath, {"-C", QDir::homePath(), "outdated", "--json"},
                     [this](const QString &out) {
-                        m_miseUpdates = parseMiseOutdated(out);
+                        m_stagedUpdateCheck.miseSucceeded = true;
+                        m_stagedUpdateCheck.mise = parseMiseOutdated(out);
                     },
                     zeroExitSuccess,
                     {{"MISE_MINIMUM_RELEASE_AGE", "0"}});
@@ -1014,14 +1059,18 @@ void Backend::checkUpdates() {
                 continue;
             launchCheck(m_gitPath, {"-C", meta.dirPath, "ls-remote", "origin", "HEAD"},
                         [this, pluginId, meta](const QString &out) {
+                            m_stagedUpdateCheck.succeededPlugins.insert(pluginId);
                             const QString remoteSha = parsePluginRemoteHead(out);
                             if (!remoteSha.isEmpty() && remoteSha != meta.localHead
                                 && !isGitAncestor(m_gitPath, meta.dirPath, remoteSha)) {
-                                m_pluginUpdates.insert(pluginId, remoteSha.left(7));
+                                m_stagedUpdateCheck.plugins.insert(pluginId, remoteSha.left(7));
                             }
                         },
                         zeroExitSuccess,
-                        gitEnv);
+                        gitEnv,
+                        [this, pluginId]() {
+                            m_stagedUpdateCheck.failedPlugins.insert(pluginId);
+                        });
         }
     }
 
@@ -1056,6 +1105,8 @@ void Backend::fetchAurRpcUrlsAsync(const QStringList &pkgNames) {
                 const auto parsed = parseAurRpcUrls(reply->readAll());
                 for (auto it = parsed.constBegin(); it != parsed.constEnd(); ++it)
                     m_aurRpcUrls.insert(it.key(), it.value());
+            } else {
+                m_aurRpcFailed = true;
             }
             reply->deleteLater();
             finishUpdateCheckStep();
@@ -1071,25 +1122,46 @@ void Backend::finishUpdateCheckStep() {
 
     m_checkingUpdates = false;
     const bool anySucceeded = (m_totalUpdateTasks == 0 || m_succeededUpdateTasks > 0);
+    const bool allSucceeded = (m_succeededUpdateTasks == m_totalUpdateTasks) && !m_aurRpcFailed;
     if (anySucceeded) {
-        if (!m_aurUpdates.isEmpty() && !m_aurRpcUrls.isEmpty()) {
-            m_aurMismatches.clear();
-            m_aurUpdates = filterAurUpdatesByUpstreamUrl(
-                m_aurUpdates, m_aurRpcUrls, m_model.allPackages(), &m_aurMismatches);
+        if (m_stagedUpdateCheck.aurSucceeded && !m_stagedUpdateCheck.aur.isEmpty() && !m_aurRpcUrls.isEmpty()) {
+            m_stagedUpdateCheck.aurMismatches.clear();
+            m_stagedUpdateCheck.aur = filterAurUpdatesByUpstreamUrl(
+                m_stagedUpdateCheck.aur, m_aurRpcUrls, m_model.allPackages(), &m_stagedUpdateCheck.aurMismatches);
         }
-        m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates, m_aurMismatches);
-        m_lastCheckedEpoch = QDateTime::currentSecsSinceEpoch();
+        m_stagedUpdateCheck.aurRpcComplete = !m_aurRpcFailed;
 
-        UpdatesCacheData cache;
-        cache.checkedAt = m_lastCheckedEpoch;
-        cache.pacman = m_pacmanUpdates;
-        cache.aur = m_aurUpdates;
-        cache.flatpak = m_flatpakUpdates;
-        cache.plugins = m_pluginUpdates;
-        cache.mise = m_miseUpdates;
-        cache.aurMismatches = m_aurMismatches;
-        cache.valid = true;
-        writeUpdatesCache(updatesCacheFilePath(), cache);
+        UpdatesCacheData previous;
+        previous.checkedAt = m_lastCheckedEpoch;
+        previous.pacman = m_pacmanUpdates;
+        previous.aur = m_aurUpdates;
+        previous.flatpak = m_flatpakUpdates;
+        previous.flatpakCommits = m_flatpakUpdateCommits;
+        previous.plugins = m_pluginUpdates;
+        previous.mise = m_miseUpdates;
+        previous.aurMismatches = m_aurMismatches;
+        previous.valid = true;
+
+        UpdatesCacheData merged = mergeUpdateCheckResults(
+            previous, m_stagedUpdateCheck, m_model.allPackages(), m_pluginMeta, m_flatpakActiveCommits);
+
+        m_pacmanUpdates = merged.pacman;
+        m_aurUpdates = merged.aur;
+        m_flatpakUpdates = merged.flatpak;
+        m_flatpakUpdateCommits = merged.flatpakCommits;
+        m_pluginUpdates = merged.plugins;
+        m_miseUpdates = merged.mise;
+        m_aurMismatches = merged.aurMismatches;
+        m_model.applyUpdates(m_pacmanUpdates, m_aurUpdates, m_flatpakUpdates, m_pluginUpdates, m_miseUpdates, m_aurMismatches);
+
+        // Only persist the 30-minute cooldown cache when every source check succeeded;
+        // partial failures must not lock in incomplete results across restarts.
+        if (allSucceeded) {
+            m_lastCheckedEpoch = QDateTime::currentSecsSinceEpoch();
+            merged.checkedAt = m_lastCheckedEpoch;
+            merged.valid = true;
+            writeUpdatesCache(updatesCacheFilePath(), merged);
+        }
     }
     emit stateChanged();
 
@@ -1098,6 +1170,11 @@ void Backend::finishUpdateCheckStep() {
         const QString omarchyShell = QStandardPaths::findExecutable("omarchy-shell");
         if (!omarchyShell.isEmpty())
             QProcess::startDetached(omarchyShell, {"marciobbj.omapkg", "refresh"});
+    }
+
+    if (m_recheckUpdatesQueued) {
+        m_recheckUpdatesQueued = false;
+        checkUpdates();
     }
 }
 
@@ -1419,6 +1496,7 @@ UpdatesCacheData Backend::readUpdatesCache(const QString &filePath) {
     out.pacman = readMap(QStringLiteral("pacman"));
     out.aur = readMap(QStringLiteral("aur"));
     out.flatpak = readMap(QStringLiteral("flatpak"));
+    out.flatpakCommits = readMap(QStringLiteral("flatpakCommits"));
     out.plugins = readMap(QStringLiteral("plugins"));
     out.mise = readMap(QStringLiteral("mise"));
     const QJsonObject mismatchesObj = root.value(QStringLiteral("aurMismatches")).toObject();
@@ -1463,6 +1541,7 @@ bool Backend::writeUpdatesCache(const QString &filePath, const UpdatesCacheData 
         {"pacman", toJsonObj(data.pacman)},
         {"aur", toJsonObj(data.aur)},
         {"flatpak", toJsonObj(data.flatpak)},
+        {"flatpakCommits", toJsonObj(data.flatpakCommits)},
         {"plugins", toJsonObj(data.plugins)},
         {"mise", toJsonObj(data.mise)},
         {"aurMismatches", mismatchesObj},
@@ -1498,7 +1577,8 @@ bool Backend::isUpdatesCacheFresh(const UpdatesCacheData &cache, qint64 nowEpoch
 
 void Backend::reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
                                             const QVector<PackageItem> &installed,
-                                            const QHash<QString, PluginMeta> &pluginMeta) {
+                                            const QHash<QString, PluginMeta> &pluginMeta,
+                                            const QHash<QString, QString> &flatpakActiveCommits) {
     QHash<QString, QString> pacmanInstalled;
     QHash<QString, QString> aurInstalled;
     QHash<QString, QString> flatpakInstalled;
@@ -1539,12 +1619,34 @@ void Backend::reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
 
     for (auto it = cache.flatpak.begin(); it != cache.flatpak.end();) {
         const auto found = flatpakInstalled.constFind(it.key());
-        if (found == flatpakInstalled.constEnd()
-            || (!it.value().isEmpty() && found.value() == it.value())) {
+        if (found == flatpakInstalled.constEnd()) {
+            cache.flatpakCommits.remove(it.key());
+            it = cache.flatpak.erase(it);
+            continue;
+        }
+        const QString installedCommit = flatpakActiveCommits.value(it.key()).trimmed();
+        const QString targetCommit = cache.flatpakCommits.value(it.key()).trimmed();
+        bool alreadyAtTarget = false;
+        if (!installedCommit.isEmpty() && !targetCommit.isEmpty()) {
+            // Compare OSTree commits when both are known so Flathub rebuilds shipping a
+            // new commit under the same human-readable version string stay visible.
+            alreadyAtTarget = installedCommit.startsWith(targetCommit, Qt::CaseInsensitive)
+                              || targetCommit.startsWith(installedCommit, Qt::CaseInsensitive);
+        } else {
+            alreadyAtTarget = !it.value().isEmpty() && found.value() == it.value();
+        }
+        if (alreadyAtTarget) {
+            cache.flatpakCommits.remove(it.key());
             it = cache.flatpak.erase(it);
         } else {
             ++it;
         }
+    }
+    for (auto it = cache.flatpakCommits.begin(); it != cache.flatpakCommits.end();) {
+        if (!cache.flatpak.contains(it.key()))
+            it = cache.flatpakCommits.erase(it);
+        else
+            ++it;
     }
 
     for (auto it = cache.plugins.begin(); it != cache.plugins.end();) {
@@ -1586,6 +1688,66 @@ void Backend::reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
         }
         ++it;
     }
+}
+
+UpdatesCacheData Backend::mergeUpdateCheckResults(const UpdatesCacheData &previous,
+                                                  const UpdateCheckOutcome &outcome,
+                                                  const QVector<PackageItem> &installed,
+                                                  const QHash<QString, PluginMeta> &pluginMeta,
+                                                  const QHash<QString, QString> &flatpakActiveCommits) {
+    // Reconcile previously known updates first so any source whose live check failed
+    // retains its un-updated entries while still dropping upgraded/removed packages.
+    UpdatesCacheData merged = previous;
+    reconcileUpdatesWithInstalled(merged, installed, pluginMeta, flatpakActiveCommits);
+
+    if (outcome.pacmanSucceeded)
+        merged.pacman = outcome.pacman;
+
+    if (outcome.aurSucceeded) {
+        if (outcome.aurRpcComplete) {
+            merged.aur = outcome.aur;
+            merged.aurMismatches = outcome.aurMismatches;
+        } else {
+            // Preserve previously known URL mismatches when the AUR RPC check failed
+            // so a transient RPC error cannot un-guard a colliding package.
+            QHash<QString, AurUrlMismatch> combinedMismatches = outcome.aurMismatches;
+            QHash<QString, QString> safeAur = outcome.aur;
+            for (auto it = merged.aurMismatches.constBegin(); it != merged.aurMismatches.constEnd(); ++it) {
+                if (safeAur.contains(it.key()) && !combinedMismatches.contains(it.key())) {
+                    AurUrlMismatch preserved = it.value();
+                    preserved.aurVersion = safeAur.value(it.key());
+                    combinedMismatches.insert(it.key(), preserved);
+                    safeAur.remove(it.key());
+                }
+            }
+            merged.aur = std::move(safeAur);
+            merged.aurMismatches = std::move(combinedMismatches);
+        }
+    }
+
+    if (outcome.flatpakSucceeded) {
+        merged.flatpak = outcome.flatpak;
+        merged.flatpakCommits = outcome.flatpakCommits;
+    }
+
+    if (outcome.miseSucceeded)
+        merged.mise = outcome.mise;
+
+    for (const QString &pluginId : outcome.succeededPlugins) {
+        if (outcome.plugins.contains(pluginId))
+            merged.plugins.insert(pluginId, outcome.plugins.value(pluginId));
+        else
+            merged.plugins.remove(pluginId);
+    }
+
+    return merged;
+}
+
+QString Backend::checkupdatesDbPath(const QString &scope) {
+    const QString uid = QString::number(static_cast<qulonglong>(::geteuid()));
+    const QString safeScope = scope.trimmed().isEmpty() ? QStringLiteral("default") : scope.trimmed();
+    return QDir(QDir::tempPath()).filePath(
+        QStringLiteral("omapkg-checkup-%1-%2").arg(safeScope, uid));
 }
 
 bool Backend::urlsMatchForAurUpdate(const QString &installedUrl, const QString &aurUrl) {
@@ -2284,7 +2446,10 @@ void Backend::launchApp(const QString &pkgId) {
     }
 }
 
-QJsonObject Backend::runCliSnapshot(bool includeUpdates, bool includeSecurity, bool notifySecurity) {
+QJsonObject Backend::runCliSnapshot(bool includeUpdates,
+                                    bool includeSecurity,
+                                    bool notifySecurity,
+                                    bool allowUpdatesCache) {
     auto runSync = [](const QString &program, const QStringList &args) -> QString {
         if (program.isEmpty())
             return {};
@@ -2318,6 +2483,7 @@ QJsonObject Backend::runCliSnapshot(bool includeUpdates, bool includeSecurity, b
 
     m_pluginMeta.clear();
     m_miseMeta.clear();
+    m_flatpakActiveCommits.clear();
     m_miseRegistry = Security::parseMiseRegistry(m_miseRegistryOut);
 
     QVector<PackageItem> items = parseExpacInstalled(
@@ -2325,7 +2491,8 @@ QJsonObject Backend::runCliSnapshot(bool includeUpdates, bool includeSecurity, b
         repoMap, orphans, omarchyDefaults);
     if (!m_flatpakPath.isEmpty())
         items.append(parseFlatpakList(runSync(m_flatpakPath,
-            {"list", "--app", "--columns=application,name,version,size,description,origin"})));
+            {"list", "--app", "--columns=application,name,version,size,description,origin,active"}),
+            &m_flatpakActiveCommits));
     if (!m_pluginsDir.isEmpty()) {
         const QString pluginListJson = m_omarchyPluginListPath.isEmpty()
                                            ? QString()
@@ -2342,121 +2509,210 @@ QJsonObject Backend::runCliSnapshot(bool includeUpdates, bool includeSecurity, b
     m_model.setPackages(std::move(items));
 
     if (includeUpdates) {
-        auto startAsync = [](const QString &program, const QStringList &args,
-                             const QMap<QString, QString> &extraEnv = {}) -> QProcess * {
-            if (program.isEmpty())
-                return nullptr;
-            auto *proc = new QProcess();
-            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-            env.insert("LC_ALL", "C");
-            for (auto it = extraEnv.cbegin(); it != extraEnv.cend(); ++it)
-                env.insert(it.key(), it.value());
-            proc->setProcessEnvironment(env);
-            proc->start(program, args);
-            return proc;
-        };
-        auto finishAsync = [](QProcess *proc) -> QString {
-            if (!proc)
-                return {};
-            proc->waitForFinished(30000);
-            const QString out = QString::fromUtf8(proc->readAllStandardOutput());
-            delete proc;
-            return out;
-        };
-
-        QProcess *pacProc = startAsync(m_checkupdatesPath, {"--nocolor"});
-        QProcess *aurProc = startAsync(m_yayPath, {"-Qua"});
-        QProcess *fpProc = startAsync(m_flatpakPath,
-            {"remote-ls", "--updates", "--app", "--columns=application,version"});
-        QProcess *miseProc = startAsync(m_misePath,
-            {"-C", QDir::homePath(), "outdated", "--json"},
-            {{"MISE_MINIMUM_RELEASE_AGE", "0"}});
-
-        struct PluginCheckJob {
-            QString id;
-            PluginMeta meta;
-            QProcess *proc = nullptr;
-        };
-        QVector<PluginCheckJob> pluginJobs;
-        if (!m_gitPath.isEmpty()) {
-            const QMap<QString, QString> gitEnv{
-                {"GIT_TERMINAL_PROMPT", "0"},
-                {"GIT_SSH_COMMAND", "ssh -oBatchMode=yes"},
+        UpdatesCacheData cached = readUpdatesCache(updatesCacheFilePath());
+        if (allowUpdatesCache && cached.valid
+            && isUpdatesCacheFresh(cached, QDateTime::currentSecsSinceEpoch())) {
+            reconcileUpdatesWithInstalled(cached, m_model.allPackages(), m_pluginMeta, m_flatpakActiveCommits);
+            m_model.applyUpdates(cached.pacman, cached.aur, cached.flatpak,
+                                 cached.plugins, cached.mise, cached.aurMismatches);
+        } else {
+            struct CliProcResult {
+                bool ran = false;
+                bool normalExit = false;
+                int exitCode = -1;
+                QString stdoutText;
+                QString stderrText;
             };
-            for (auto it = m_pluginMeta.cbegin(); it != m_pluginMeta.cend(); ++it) {
-                const PluginMeta &meta = it.value();
-                if (!meta.isGit || meta.localHead.isEmpty() || meta.remoteUrl.isEmpty())
+            auto startAsync = [](const QString &program, const QStringList &args,
+                                 const QMap<QString, QString> &extraEnv = {}) -> QProcess * {
+                if (program.isEmpty())
+                    return nullptr;
+                auto *proc = new QProcess();
+                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+                env.insert("LC_ALL", "C");
+                for (auto it = extraEnv.cbegin(); it != extraEnv.cend(); ++it)
+                    env.insert(it.key(), it.value());
+                proc->setProcessEnvironment(env);
+                proc->start(program, args);
+                return proc;
+            };
+            auto finishAsync = [](QProcess *proc) -> CliProcResult {
+                CliProcResult res;
+                if (!proc)
+                    return res;
+                res.ran = true;
+                if (proc->waitForFinished(30000)) {
+                    res.normalExit = (proc->exitStatus() == QProcess::NormalExit);
+                    res.exitCode = proc->exitCode();
+                } else {
+                    proc->kill();
+                    proc->waitForFinished(1000);
+                }
+                res.stdoutText = QString::fromUtf8(proc->readAllStandardOutput());
+                res.stderrText = QString::fromUtf8(proc->readAllStandardError());
+                delete proc;
+                return res;
+            };
+
+            QProcess *pacProc = startAsync(m_checkupdatesPath, {"--nocolor"},
+                {{"CHECKUPDATES_DB", checkupdatesDbPath(QStringLiteral("cli"))}});
+            QProcess *aurProc = startAsync(m_yayPath, {"-Qua"});
+            QProcess *fpProc = startAsync(m_flatpakPath,
+                {"remote-ls", "--updates", "--app", "--columns=application,version,commit"});
+            QProcess *miseProc = startAsync(m_misePath,
+                {"-C", QDir::homePath(), "outdated", "--json"},
+                {{"MISE_MINIMUM_RELEASE_AGE", "0"}});
+
+            struct PluginCheckJob {
+                QString id;
+                PluginMeta meta;
+                QProcess *proc = nullptr;
+            };
+            QVector<PluginCheckJob> pluginJobs;
+            if (!m_gitPath.isEmpty()) {
+                const QMap<QString, QString> gitEnv{
+                    {"GIT_TERMINAL_PROMPT", "0"},
+                    {"GIT_SSH_COMMAND", "ssh -oBatchMode=yes"},
+                };
+                for (auto it = m_pluginMeta.cbegin(); it != m_pluginMeta.cend(); ++it) {
+                    const PluginMeta &meta = it.value();
+                    if (!meta.isGit || meta.localHead.isEmpty() || meta.remoteUrl.isEmpty())
+                        continue;
+                    pluginJobs.append({
+                        it.key(),
+                        meta,
+                        startAsync(m_gitPath, {"-C", meta.dirPath, "ls-remote", "origin", "HEAD"}, gitEnv)
+                    });
+                }
+            }
+
+            UpdateCheckOutcome outcome;
+            int totalTasks = 0;
+            int succeededTasks = 0;
+
+            const CliProcResult pacRes = finishAsync(pacProc);
+            if (pacRes.ran) {
+                ++totalTasks;
+                if (pacRes.normalExit && (pacRes.exitCode == 0 || pacRes.exitCode == 2)) {
+                    ++succeededTasks;
+                    outcome.pacmanSucceeded = true;
+                    outcome.pacman = parseUpdatesOutput(pacRes.stdoutText);
+                }
+            }
+
+            const CliProcResult aurRes = finishAsync(aurProc);
+            if (aurRes.ran) {
+                ++totalTasks;
+                if (aurRes.normalExit
+                    && (aurRes.exitCode == 0 || (aurRes.exitCode == 1 && aurRes.stderrText.trimmed().isEmpty()))) {
+                    ++succeededTasks;
+                    outcome.aurSucceeded = true;
+                    outcome.aur = parseUpdatesOutput(aurRes.stdoutText);
+                }
+            }
+
+            const CliProcResult fpRes = finishAsync(fpProc);
+            if (fpRes.ran) {
+                ++totalTasks;
+                if (fpRes.normalExit && fpRes.exitCode == 0) {
+                    ++succeededTasks;
+                    outcome.flatpakSucceeded = true;
+                    outcome.flatpak = parseFlatpakUpdates(fpRes.stdoutText, &outcome.flatpakCommits);
+                }
+            }
+
+            const CliProcResult miseRes = finishAsync(miseProc);
+            if (miseRes.ran) {
+                ++totalTasks;
+                if (miseRes.normalExit && miseRes.exitCode == 0) {
+                    ++succeededTasks;
+                    outcome.miseSucceeded = true;
+                    outcome.mise = parseMiseOutdated(miseRes.stdoutText);
+                }
+            }
+
+            for (const auto &job : pluginJobs) {
+                const CliProcResult pRes = finishAsync(job.proc);
+                if (!pRes.ran)
                     continue;
-                pluginJobs.append({
-                    it.key(),
-                    meta,
-                    startAsync(m_gitPath, {"-C", meta.dirPath, "ls-remote", "origin", "HEAD"}, gitEnv)
-                });
-            }
-        }
-
-        const auto pacUpdates = parseUpdatesOutput(finishAsync(pacProc));
-        auto aurUpdates = parseUpdatesOutput(finishAsync(aurProc));
-        const auto fpUpdates = parseFlatpakUpdates(finishAsync(fpProc));
-        const auto miseUpdates = parseMiseOutdated(finishAsync(miseProc));
-        QHash<QString, QString> pluginUpdates;
-        for (const auto &job : pluginJobs) {
-            const QString remoteSha = parsePluginRemoteHead(finishAsync(job.proc));
-            if (!remoteSha.isEmpty() && remoteSha != job.meta.localHead
-                && !isGitAncestor(m_gitPath, job.meta.dirPath, remoteSha)) {
-                pluginUpdates.insert(job.id, remoteSha.left(7));
-            }
-        }
-
-        QHash<QString, AurUrlMismatch> aurMismatches;
-        if (!aurUpdates.isEmpty()) {
-            QStringList toVerify;
-            for (const auto &pkg : m_model.allPackages()) {
-                if (pkg.source == "aur" && !pkg.url.trimmed().isEmpty() && aurUpdates.contains(pkg.name))
-                    toVerify.append(pkg.name);
-            }
-            if (!toVerify.isEmpty()) {
-                QHash<QString, QString> rpcUrls;
-                constexpr int kBatchSize = 50;
-                constexpr int kTimeoutMs = 8000;
-                const QString appVer = QCoreApplication::applicationVersion();
-                const QString userAgent = QStringLiteral("omapkg/") + (appVer.isEmpty() ? QStringLiteral("dev") : appVer);
-                for (int offset = 0; offset < toVerify.size(); offset += kBatchSize) {
-                    QUrl url(QStringLiteral("https://aur.archlinux.org/rpc/v5/info"));
-                    QUrlQuery query;
-                    for (const QString &name : toVerify.mid(offset, kBatchSize))
-                        query.addQueryItem(QStringLiteral("arg[]"), name);
-                    url.setQuery(query);
-
-                    QNetworkRequest req(url);
-                    req.setHeader(QNetworkRequest::UserAgentHeader, userAgent);
-                    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-                    req.setTransferTimeout(kTimeoutMs);
-
-                    QEventLoop loop;
-                    QTimer timer;
-                    timer.setSingleShot(true);
-                    QNetworkReply *reply = m_nam.get(req);
-                    QObject::connect(&timer, &QTimer::timeout, reply, &QNetworkReply::abort);
-                    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-                    timer.start(kTimeoutMs);
-                    loop.exec();
-
-                    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                    if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
-                        const auto parsed = parseAurRpcUrls(reply->readAll());
-                        for (auto it = parsed.constBegin(); it != parsed.constEnd(); ++it)
-                            rpcUrls.insert(it.key(), it.value());
+                ++totalTasks;
+                if (pRes.normalExit && pRes.exitCode == 0) {
+                    ++succeededTasks;
+                    outcome.succeededPlugins.insert(job.id);
+                    const QString remoteSha = parsePluginRemoteHead(pRes.stdoutText);
+                    if (!remoteSha.isEmpty() && remoteSha != job.meta.localHead
+                        && !isGitAncestor(m_gitPath, job.meta.dirPath, remoteSha)) {
+                        outcome.plugins.insert(job.id, remoteSha.left(7));
                     }
-                    reply->deleteLater();
-                }
-                if (!rpcUrls.isEmpty()) {
-                    aurUpdates = filterAurUpdatesByUpstreamUrl(
-                        aurUpdates, rpcUrls, m_model.allPackages(), &aurMismatches);
+                } else {
+                    outcome.failedPlugins.insert(job.id);
                 }
             }
+
+            bool aurRpcFailed = false;
+            if (outcome.aurSucceeded && !outcome.aur.isEmpty()) {
+                QStringList toVerify;
+                for (const auto &pkg : m_model.allPackages()) {
+                    if (pkg.source == "aur" && !pkg.url.trimmed().isEmpty() && outcome.aur.contains(pkg.name))
+                        toVerify.append(pkg.name);
+                }
+                if (!toVerify.isEmpty()) {
+                    QHash<QString, QString> rpcUrls;
+                    constexpr int kBatchSize = 50;
+                    constexpr int kTimeoutMs = 8000;
+                    const QString appVer = QCoreApplication::applicationVersion();
+                    const QString userAgent = QStringLiteral("omapkg/") + (appVer.isEmpty() ? QStringLiteral("dev") : appVer);
+                    for (int offset = 0; offset < toVerify.size(); offset += kBatchSize) {
+                        QUrl url(QStringLiteral("https://aur.archlinux.org/rpc/v5/info"));
+                        QUrlQuery query;
+                        for (const QString &name : toVerify.mid(offset, kBatchSize))
+                            query.addQueryItem(QStringLiteral("arg[]"), name);
+                        url.setQuery(query);
+
+                        QNetworkRequest req(url);
+                        req.setHeader(QNetworkRequest::UserAgentHeader, userAgent);
+                        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+                        req.setTransferTimeout(kTimeoutMs);
+
+                        QEventLoop loop;
+                        QTimer timer;
+                        timer.setSingleShot(true);
+                        QNetworkReply *reply = m_nam.get(req);
+                        QObject::connect(&timer, &QTimer::timeout, reply, &QNetworkReply::abort);
+                        QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+                        timer.start(kTimeoutMs);
+                        loop.exec();
+
+                        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                        if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
+                            const auto parsed = parseAurRpcUrls(reply->readAll());
+                            for (auto it = parsed.constBegin(); it != parsed.constEnd(); ++it)
+                                rpcUrls.insert(it.key(), it.value());
+                        } else {
+                            aurRpcFailed = true;
+                        }
+                        reply->deleteLater();
+                    }
+                    if (!rpcUrls.isEmpty()) {
+                        outcome.aur = filterAurUpdatesByUpstreamUrl(
+                            outcome.aur, rpcUrls, m_model.allPackages(), &outcome.aurMismatches);
+                    }
+                }
+            }
+            outcome.aurRpcComplete = !aurRpcFailed;
+
+            UpdatesCacheData merged = mergeUpdateCheckResults(
+                cached.valid ? cached : UpdatesCacheData{},
+                outcome, m_model.allPackages(), m_pluginMeta, m_flatpakActiveCommits);
+            m_model.applyUpdates(merged.pacman, merged.aur, merged.flatpak,
+                                 merged.plugins, merged.mise, merged.aurMismatches);
+
+            if (succeededTasks == totalTasks && !aurRpcFailed) {
+                merged.checkedAt = QDateTime::currentSecsSinceEpoch();
+                merged.valid = true;
+                writeUpdatesCache(updatesCacheFilePath(), merged);
+            }
         }
-        m_model.applyUpdates(pacUpdates, aurUpdates, fpUpdates, pluginUpdates, miseUpdates, aurMismatches);
     }
 
     if (includeSecurity) {

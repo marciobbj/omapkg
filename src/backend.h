@@ -70,10 +70,28 @@ struct UpdatesCacheData {
     QHash<QString, QString> pacman;
     QHash<QString, QString> aur;
     QHash<QString, QString> flatpak;
+    QHash<QString, QString> flatpakCommits;
     QHash<QString, QString> plugins;
     QHash<QString, QString> mise;
     QHash<QString, AurUrlMismatch> aurMismatches;
     bool valid = false;
+};
+
+struct UpdateCheckOutcome {
+    bool pacmanSucceeded = false;
+    bool aurSucceeded = false;
+    bool flatpakSucceeded = false;
+    bool miseSucceeded = false;
+    bool aurRpcComplete = true;
+    QSet<QString> succeededPlugins;
+    QSet<QString> failedPlugins;
+    QHash<QString, QString> pacman;
+    QHash<QString, QString> aur;
+    QHash<QString, QString> flatpak;
+    QHash<QString, QString> flatpakCommits;
+    QHash<QString, QString> plugins;
+    QHash<QString, QString> mise;
+    QHash<QString, AurUrlMismatch> aurMismatches;
 };
 
 enum class PackageUpdateStrategy {
@@ -142,7 +160,10 @@ public:
     Q_INVOKABLE void launchApp(const QString &pkgId);
 
     // Synchronous snapshot helper used by the headless CLI commands.
-    QJsonObject runCliSnapshot(bool includeUpdates, bool includeSecurity = false, bool notifySecurity = false);
+    QJsonObject runCliSnapshot(bool includeUpdates,
+                               bool includeSecurity = false,
+                               bool notifySecurity = false,
+                               bool allowUpdatesCache = false);
 
     // Pure parsing and update-routing helpers exposed for unit testing.
     static QVector<PackageItem> parseExpacInstalled(const QString &output,
@@ -151,8 +172,10 @@ public:
                                                     const QSet<QString> &omarchyDefaults);
     static QHash<QString, QString> parseExpacRepos(const QString &output);
     static QHash<QString, QString> parseUpdatesOutput(const QString &output);
-    static QVector<PackageItem> parseFlatpakList(const QString &output);
-    static QHash<QString, QString> parseFlatpakUpdates(const QString &output);
+    static QVector<PackageItem> parseFlatpakList(const QString &output,
+                                                 QHash<QString, QString> *activeCommitsOut = nullptr);
+    static QHash<QString, QString> parseFlatpakUpdates(const QString &output,
+                                                       QHash<QString, QString> *commitsOut = nullptr);
     static qint64 parseSizeBytes(const QString &humanSize);
     static QVariantMap parsePacmanDetails(const QString &output);
     static QVariantMap parseFlatpakDetails(const QString &output);
@@ -186,7 +209,14 @@ public:
                                     qint64 ttlSecs = kUpdatesCacheTtlSecs);
     static void reconcileUpdatesWithInstalled(UpdatesCacheData &cache,
                                               const QVector<PackageItem> &installed,
-                                              const QHash<QString, PluginMeta> &pluginMeta = {});
+                                              const QHash<QString, PluginMeta> &pluginMeta = {},
+                                              const QHash<QString, QString> &flatpakActiveCommits = {});
+    static UpdatesCacheData mergeUpdateCheckResults(const UpdatesCacheData &previous,
+                                                    const UpdateCheckOutcome &outcome,
+                                                    const QVector<PackageItem> &installed,
+                                                    const QHash<QString, PluginMeta> &pluginMeta = {},
+                                                    const QHash<QString, QString> &flatpakActiveCommits = {});
+    static QString checkupdatesDbPath(const QString &scope);
     static bool urlsMatchForAurUpdate(const QString &installedUrl, const QString &aurUrl);
     static QHash<QString, QString> parseAurRpcUrls(const QByteArray &json);
     static QHash<QString, QString> filterAurUpdatesByUpstreamUrl(
@@ -252,12 +282,17 @@ private:
     QString m_duOut;
 
     bool m_checkingUpdates = false;
+    bool m_recheckUpdatesQueued = false;
     int m_pendingUpdateTasks = 0;
     int m_totalUpdateTasks = 0;
     int m_succeededUpdateTasks = 0;
+    bool m_aurRpcFailed = false;
+    UpdateCheckOutcome m_stagedUpdateCheck;
     QHash<QString, QString> m_pacmanUpdates;
     QHash<QString, QString> m_aurUpdates;
     QHash<QString, QString> m_flatpakUpdates;
+    QHash<QString, QString> m_flatpakUpdateCommits;
+    QHash<QString, QString> m_flatpakActiveCommits;
     QHash<QString, QString> m_pluginUpdates;
     QHash<QString, QString> m_miseUpdates;
     QHash<QString, QString> m_aurRpcUrls;
